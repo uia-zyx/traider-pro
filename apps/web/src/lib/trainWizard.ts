@@ -1,13 +1,6 @@
 /** Pure helpers for the Lab training wizard (easy to unit-test). */
 
-export type WizardStep = 1 | 2 | 3 | 4
-
-export const WIZARD_STEPS: { id: WizardStep; title: string; hint: string }[] = [
-  { id: 1, title: "Скрининг", hint: "MOEX API → лучшие бумаги" },
-  { id: 2, title: "Окно", hint: "Lookback и holdout" },
-  { id: 3, title: "Обучение", hint: "Rank-alpha и WF" },
-  { id: 4, title: "Симуляция", hint: "Прогон по датам" },
-]
+export type WizardStep = 1 | 2 | 3 | 4 | 5
 
 /** Bar sizes available for RL training (minutes). */
 export const TRAIN_INTERVALS = [
@@ -143,11 +136,10 @@ export function canLeaveStep(
   if (step === 2) {
     return state.lookbackDays >= 60 && TRAIN_INTERVAL_SET.has(state.intervalMinutes)
   }
-  // 3 → 4 and stay on 4 always allowed
   return true
 }
 
 export function clampStep(n: number): WizardStep {
   if (!Number.isFinite(n)) return 1
-  return Math.min(4, Math.max(1, Math.trunc(n))) as WizardStep
+  return Math.min(5, Math.max(1, Math.trunc(n))) as WizardStep
 }

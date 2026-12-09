@@ -17,7 +17,7 @@ const builtinLinks: Record<string, { to: string; description: string }> = {
   train_alpha_rank: { to: "/lab?algo=alpha&step=3", description: "Обучите LightGBM ранжировать бумаги и проверьте качество на новых периодах." },
   nested_wf_rank: { to: "/lab?algo=alpha&step=3", description: "Запустите «Только walk-forward» для проверки LightGBM на последовательных тестовых периодах." },
   train_note_torch: { to: "/lab?algo=note_torch&step=3", description: "Обучите торговую политику и откройте отчёт на отложенных данных." },
-  train_rl_sweep: { to: "/rl", description: "Сравните RL-агентов и проверьте портфель после торговых издержек." },
+  train_rl_sweep: { to: "/lab?algo=rl&step=3", description: "Сравните RL-агентов и проверьте портфель после торговых издержек." },
 }
 const jobs = useJobsStore()
 const algorithms = shallowRef<Algorithm[]>([])

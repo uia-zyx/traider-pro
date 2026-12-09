@@ -10,6 +10,7 @@ import { api, type ModelInfo } from "@/lib/api"
 import { num, pct } from "@/lib/format"
 
 const props = defineProps<{ active: boolean; tickers: string[]; lookbackDays: number }>()
+const emit = defineEmits<{ completed: [run: { id: string; modelId: string; tickers: string[] }] }>()
 const dateFormatter = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Moscow", year: "numeric", month: "2-digit", day: "2-digit" })
 const now = new Date()
 const sixMonthsAgo = new Date(now)
@@ -58,6 +59,8 @@ async function runSimulation() {
     error.value = "Укажите плечо от 1× до 50×."
     return
   }
+  const selectedModel = model.value
+  const tickers = [...props.tickers]
   running.value = true
   runId.value = ""
   metrics.value = null
@@ -65,8 +68,8 @@ async function runSimulation() {
     const result = await api.autoLiveSimulate({
       date_from: from.value,
       date_to: to.value,
-      model: model.value.path || model.value.id,
-      tickers: [...props.tickers],
+      model: selectedModel.path || selectedModel.id,
+      tickers,
       signal: "alpha",
       lookback_days: props.lookbackDays,
       auto_leverage: autoLeverage.value,
@@ -74,6 +77,7 @@ async function runSimulation() {
     })
     runId.value = result.run_id || ""
     metrics.value = result.metrics ?? null
+    if (runId.value && result.ok !== false) emit("completed", { id: runId.value, modelId: selectedModel.id, tickers })
   } catch (issue) {
     error.value = issue instanceof Error ? issue.message : String(issue)
   } finally {

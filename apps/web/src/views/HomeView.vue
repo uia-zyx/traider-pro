@@ -57,7 +57,7 @@ const studies = computed(() => [
     key: "note",
     title: "Умная модель",
     detail: "NoteTorch · портфель из выбранных акций",
-    to: { name: "lab", query: { algo: "note_torch" } },
+    to: { name: "lab", query: { algo: "note_torch", step: "4" } },
     icon: Layers,
     sharpe: note.value?.holdout?.sharpe,
     lowerLabel: "Доходность",
@@ -70,7 +70,7 @@ const studies = computed(() => [
     key: "alpha",
     title: "Ранжирование акций",
     detail: "LightGBM · последовательные тестовые окна",
-    to: { name: "lab", query: { algo: "alpha" } },
+    to: { name: "lab", query: { algo: "alpha", step: "4" } },
     icon: FlaskConical,
     sharpe: alpha.value?.oos_sharpe,
     lowerLabel: "Торговых дней",
@@ -83,7 +83,7 @@ const studies = computed(() => [
     key: "rl",
     title: "Обучение RL",
     detail: "Политики по отдельным акциям",
-    to: { name: "rl" },
+    to: { name: "lab", query: { algo: "rl", step: "4" } },
     icon: Network,
     sharpe: rl.value?.ok ? rl.value.sharpe : undefined,
     lowerLabel: "Доходность",
@@ -105,7 +105,7 @@ const studies = computed(() => [
         </p>
         <div class="mt-5 flex flex-wrap gap-2.5">
           <RouterLink
-            :to="{ name: 'lab', query: { algo: 'note_torch' } }"
+            :to="{ name: 'lab', query: { algo: 'note_torch', step: '1' } }"
             class="inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/85 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
             data-testid="home-open-lab"
           >

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue"
+import { useRoute } from "vue-router"
 import { Brain, Newspaper, RefreshCw } from "lucide-vue-next"
 import Button from "@/components/ui/Button.vue"
 import Badge from "@/components/ui/Badge.vue"
@@ -118,6 +119,7 @@ const SIGNAL_TABS: SignalTab[] = [
   },
 ]
 
+const route = useRoute()
 const models = useModelsStore()
 const rl = useRlStore()
 
@@ -684,6 +686,21 @@ function onPrefsUpdated() {
   void loadPlatformPrefs({ applySignal: false })
 }
 
+function applyTradeHandoff() {
+  const intent = route.query.mode
+  if (intent !== "manual" && intent !== "auto") return
+  algo.value = "model"
+  signalId.value = "alpha"
+  workTab.value = intent === "auto" ? "auto" : "desk"
+  const id = route.query.model
+  if (typeof id === "string" && id) {
+    if (models.alphaModels.some((item) => item.id === id)) models.pick(id)
+    else message.value = "Модель из прогона недоступна. Выберите сохранённую модель."
+  }
+}
+
+watch(() => [route.query.mode, route.query.model], applyTradeHandoff)
+
 onMounted(async () => {
   await Promise.all([rl.init(), models.load("alpha"), loadPlatformPrefs({ applySignal: false })])
   // RL zip нельзя скорить как α — если в localStorage остался rl-id, сброс на первый α
@@ -711,6 +728,7 @@ onMounted(async () => {
   } catch {
     /* ignore */
   }
+  applyTradeHandoff()
   syncModeParamsFromPreset(currentMode.value)
   await refresh()
   if (phase.value === "work" && algo.value === "model") scheduleRefreshPicks()
@@ -813,7 +831,7 @@ watch(
       <div>
         <p class="text-sm font-medium">Подключение счёта</p>
         <p class="mt-1 text-xs text-muted-foreground">
-          Сначала режим исполнения. Дальше — вкладки моделей и LLM.
+          {{ route.query.mode === "auto" ? "Подключите счёт для автоторговли. Заявки по умолчанию отключены." : "Выберите счёт для работы в терминале." }}
         </p>
       </div>
       <div class="grid grid-cols-2 gap-2">

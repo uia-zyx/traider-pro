@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test"
 
 test.describe("Lab wizard", () => {
-  test("shows wizard steps screening → time → train", async ({ page }) => {
+  test("guides from stocks and algorithm through simulation to trade", async ({ page }) => {
     await page.route("**/api/**", async (route) => {
       const url = route.request().url()
       if (url.includes("/api/meta/rl-default")) {
@@ -53,6 +53,8 @@ test.describe("Lab wizard", () => {
 
     await page.getByTestId("wizard-next").click()
     await expect(page.getByTestId("wizard-panel-2")).toBeVisible()
+    await expect(page.getByRole("radio", { name: "LightGBM", exact: true })).toBeChecked()
+    await page.getByText(/^Настройки окна/).click()
     await page.getByTestId("time-auto").click()
     await expect(page.getByTestId("lookback-days")).toHaveValue("1500")
     await expect(page.getByTestId("vol-scale")).toBeChecked()
@@ -62,8 +64,13 @@ test.describe("Lab wizard", () => {
     await expect(page.getByTestId("time-auto")).toBeHidden()
     await expect(page.getByTestId("start-train")).toBeEnabled()
     await expect(page.getByTestId("lab-metrics")).toContainText("Цель Sharpe 5–10")
-    await page.getByRole("link", { name: "Обучение RL", exact: true }).last().click()
-    await expect(page.getByTestId("rl-workspace")).toBeVisible()
+    await page.getByTestId("wizard-next").click()
+    await expect(page.getByTestId("wizard-panel-4")).toBeVisible()
+    await page.getByTestId("wizard-next").click()
+    await expect(page.getByTestId("wizard-panel-5")).toBeVisible()
+    await expect(page.getByTestId("lab-trade-manual")).toHaveAttribute("href", "/trade?mode=manual")
+    await expect(page.getByTestId("lab-trade-auto")).toBeDisabled()
+    await expect(page.getByText("Сначала сохраните выбранные акции в терминал.")).toBeVisible()
   })
   test("chooses the NoteTorch report instead of a date simulation", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 })
@@ -74,10 +81,11 @@ test.describe("Lab wizard", () => {
       return route.fulfill({ json: {} })
     })
     await page.goto("/lab?algo=note_torch")
-    await expect(page.getByTestId("wizard-step-4")).toHaveText("4. Отчёт")
+    await expect(page.getByTestId("wizard-step-4")).toHaveText("4. Симуляция")
+    await page.getByTestId("wizard-next").click()
+    await expect(page.getByRole("radio", { name: "NoteTorch", exact: true })).toBeChecked()
     await page.getByRole("button", { name: "Стандартный набор NoteTorch" }).click()
-    await expect(page.getByTestId("wizard-panel-1")).toContainText("Выбрано 5")
-    await page.getByTestId("wizard-step-2").click()
+    await page.getByText(/^Настройки окна/).click()
     await expect(page.getByTestId("holdout-months")).toBeVisible()
     await expect(page.getByTestId("horizon-bars")).toBeHidden()
     await page.getByTestId("wizard-step-3").click()
@@ -88,8 +96,9 @@ test.describe("Lab wizard", () => {
     await expect(page.getByTestId("lab-sim-run")).toBeHidden()
   })
 
-  test("runs LightGBM simulation from the final step and opens its report", async ({ page }) => {
+  test("runs a simulation, saves the trade list and passes the model ID to auto", async ({ page }) => {
     let payload: Record<string, unknown> | null = null
+    let saved: Record<string, unknown> | null = null
     await page.route("**/api/**", async (route) => {
       const path = new URL(route.request().url()).pathname
       if (["/api/jobs", "/api/data/tickers", "/api/sims"].includes(path)) return route.fulfill({ json: [] })
@@ -98,6 +107,10 @@ test.describe("Lab wizard", () => {
       if (path === "/api/live/auto/simulate") {
         payload = route.request().postDataJSON() as Record<string, unknown>
         return route.fulfill({ json: { run_id: "sim-1", metrics: { ret: 0.1, sharpe: 0, n_trades: 0 } } })
+      }
+      if (path === "/api/prefs/platform" && route.request().method() === "PUT") {
+        saved = route.request().postDataJSON() as Record<string, unknown>
+        return route.fulfill({ json: saved })
       }
       if (path === "/api/sims/sim-1") return route.fulfill({ json: { metrics: {}, files: {} } })
       return route.fulfill({ json: {} })
@@ -109,6 +122,13 @@ test.describe("Lab wizard", () => {
     await page.getByTestId("lab-sim-run").click()
     await expect.poll(() => payload).toMatchObject({ model: "alpha.joblib", signal: "alpha", date_from: "2026-01-01", date_to: "2026-03-01", leverage: 1 })
     await expect(page.getByTestId("wizard-panel-4")).toContainText("10.0%")
+    await page.getByTestId("wizard-next").click()
+    await expect(page.getByTestId("lab-trade-auto")).toBeDisabled()
+    await page.getByTestId("lab-apply-pipeline").click()
+    await expect.poll(() => saved).toMatchObject({ trade_tickers: expect.arrayContaining(["SBER"]) })
+    await expect(page.getByTestId("lab-apply-pipeline")).toHaveText("Список сохранён")
+    await expect(page.getByTestId("lab-trade-auto")).toHaveAttribute("href", "/trade?mode=auto&signal=alpha&model=alpha-1")
+    await page.getByTestId("wizard-back").click()
     await page.getByRole("link", { name: "Открыть отчёт симуляции" }).click()
     await expect(page).toHaveURL(/\/sim\?id=sim-1$/)
   })
@@ -137,6 +157,7 @@ test.describe("Lab wizard", () => {
 
 test("RL separates validation from the holdout and sends edited training parameters", async ({ page }) => {
   let requested: Record<string, unknown> | null = null
+  await page.addInitScript(() => localStorage.setItem("traider.lab.alpha.draft", JSON.stringify({ tickers: ["SBER"] })))
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname
     if (path === "/api/meta/rl-default") {
@@ -165,13 +186,21 @@ test("RL separates validation from the holdout and sends edited training paramet
     return route.fulfill({ json: {} })
   })
   await page.goto("/rl")
-  await expect(page.getByTestId("rl-leaderboard")).toContainText("1.53")
-  await expect(page.getByTestId("rl-leaderboard")).toContainText("-0.50")
-  await expect(page.getByTestId("rl-sharpe-target")).toHaveText("Ниже цели")
+  await expect(page).toHaveURL(/\/lab\?algo=rl&step=3$/)
+  await page.getByTestId("wizard-back").click()
+  await page.getByRole("radio", { name: "LightGBM", exact: true }).check()
+  await expect(page.getByTestId("wizard-next")).toBeDisabled()
+  await page.getByRole("radio", { name: "RL", exact: true }).check()
+  await page.getByTestId("wizard-next").click()
+  await expect(page.getByTestId("rl-leaderboard")).toBeHidden()
   await page.getByTestId("rl-perTicker").fill("2")
   await page.getByTestId("rl-start").click()
   await expect.poll(() => requested).toMatchObject({ type: "train_rl_sweep", config: { tickers: ["SBER"], per_ticker_models: 2 } })
   await expect(page.getByTestId("job-strip")).toContainText("Обучение RL")
+  await page.getByTestId("wizard-next").click()
+  await expect(page.getByTestId("rl-leaderboard")).toContainText("1.53")
+  await expect(page.getByTestId("rl-leaderboard")).toContainText("-0.50")
+  await expect(page.getByTestId("rl-sharpe-target")).toHaveText("Ниже цели")
 })
 
 test.describe("Trade model picker", () => {
@@ -245,11 +274,12 @@ test("mobile grouped menu reaches models, replays and providers", async ({ page 
     if (path === "/api/markets/providers") return route.fulfill({ json: { providers: [] } })
     return route.fulfill({ json: {} })
   })
-  await page.goto("/rl")
+  await page.goto("/lab")
   const menuButton = page.getByRole("button", { name: "Открыть меню" })
   const menu = page.getByRole("navigation", { name: "Все разделы" })
   await menuButton.click()
   await expect(menu.getByRole("group", { name: "Исследования" })).toBeVisible()
+  await expect(menu.getByRole("link", { name: "Обучение RL", exact: true })).toHaveCount(0)
   await menu.getByRole("link", { name: "Модели", exact: true }).click()
   await expect(page).toHaveURL(/\/models$/)
   await expect(menu).toBeHidden()

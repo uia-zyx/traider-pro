@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref } from "vue"
 import { RouterLink, RouterView, useRoute } from "vue-router"
-import { Activity, ChartNoAxesCombined, CandlestickChart, FlaskConical, Globe, Home, Layers, LineChart, List, Menu, Moon, Network, Settings, Sun, X } from "lucide-vue-next"
+import { Activity, Bot, ChartNoAxesCombined, CandlestickChart, FlaskConical, Globe, Home, Layers, LineChart, List, Menu, Moon, Settings, Sun, X } from "lucide-vue-next"
 import Button from "@/components/ui/Button.vue"
 import Badge from "@/components/ui/Badge.vue"
 import { useThemeStore } from "@/stores/theme"
@@ -24,6 +24,7 @@ const groups = [
     label: "Торговля",
     links: [
       { to: "/trade", label: "Терминал", icon: LineChart },
+      { to: "/trade?mode=auto", label: "Автоторговля", icon: Bot },
       { to: "/universe", label: "Списки акций", icon: List },
     ],
   },
@@ -31,7 +32,6 @@ const groups = [
     label: "Исследования",
     links: [
       { to: "/lab", label: "Лаборатория", icon: FlaskConical },
-      { to: "/rl", label: "Обучение RL", icon: Network },
       { to: "/training/algorithms", label: "Алгоритмы обучения", icon: Layers },
       { to: "/compare", label: "Сравнение стратегий", icon: ChartNoAxesCombined },
       { to: "/models", label: "Модели", icon: Layers },
@@ -100,6 +100,8 @@ onBeforeUnmount(() => {
 
 function isActive(path: string) {
   if (path === "/lab") return route.name === "lab"
+  if (path === "/trade?mode=auto") return route.name === "trade" && route.query.mode === "auto"
+  if (path === "/trade") return route.name === "trade" && route.query.mode !== "auto"
   return path === "/" ? route.path === "/" : route.path.startsWith(path)
 }
 

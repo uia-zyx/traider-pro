@@ -31,13 +31,20 @@ type NoteReport = {
 }
 type Equity = { time: number[]; equity: number[] }
 
+const props = defineProps<{ tickers: string[] }>()
+const symbolKey = (values: string[]) => [...values].sort().join(",")
+const activeTickers = computed(() => symbolKey(props.tickers))
 const jobs = useJobsStore()
 const runs = computed(() => jobs.jobs
   .filter((job) => job.type === "train_note_torch" && job.status === "completed")
   .sort((a, b) => b.created_at.localeCompare(a.created_at)))
 const selected = ref("")
-const runId = computed(() => runs.value.find((run) => run.id === selected.value)?.id ?? runs.value[0]?.id)
+const preferredRun = computed(() => runs.value.find((run) => Array.isArray(run.config?.tickers)
+  && symbolKey(run.config.tickers.map(String)) === activeTickers.value) ?? runs.value[0])
+const runId = computed(() => runs.value.find((run) => run.id === selected.value)?.id ?? preferredRun.value?.id)
 const report = shallowRef<NoteReport | null>(null)
+const differentTickers = computed(() => activeTickers.value && report.value?.tickers?.length
+  && symbolKey(report.value.tickers) !== activeTickers.value)
 const series = shallowRef<Equity | null>(null)
 const loading = ref(false)
 const error = ref("")
@@ -106,13 +113,16 @@ watch(runId, async (id, _, invalidate) => {
         aria-label="Прогон NoteTorch"
         class="max-w-40 rounded-md border border-border bg-background px-2 py-1 text-xs"
       >
-        <option value="">Последний прогон</option>
+        <option value="">Автоматический выбор</option>
         <option v-for="run in runs" :key="run.id" :value="run.id">
           {{ dateFormat.format(new Date(run.created_at)) }}
         </option>
       </select>
     </template>
     <div v-if="report?.holdout" class="space-y-3">
+      <p v-if="differentTickers" class="text-xs text-muted-foreground" role="status">
+        Этот прогон рассчитан для другого набора акций.
+      </p>
       <p v-if="report.tickers?.length || period" class="text-xs text-muted-foreground">
         {{ [report.tickers?.join(", "), period, `${num(report.holdout.n_days, 0)} торговых дней`].filter(Boolean).join(" · ") }}
       </p>

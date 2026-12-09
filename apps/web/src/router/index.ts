@@ -53,8 +53,7 @@ const router = createRouter({
     {
       path: "/rl",
       name: "rl",
-      component: () => import("@/views/RlView.vue"),
-      meta: { title: "Обучение RL", subtitle: "Сравнение агентов и отложенный тест" },
+      redirect: { name: "lab", query: { algo: "rl", step: "3" } },
     },
     {
       path: "/training/algorithms",
