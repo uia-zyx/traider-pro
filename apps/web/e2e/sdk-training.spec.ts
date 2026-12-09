@@ -11,7 +11,9 @@ test("runs an installed SDK algorithm and opens a built-in trainer", async ({ pa
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname
     if (path === "/api/training/algorithms") return route.fulfill({ json: { algorithms: [
+      { id: "train_portfolio_rl", title: "Портфельная RL‑модель", builtin: true },
       { id: "train_note_torch", title: "NoteTorch", builtin: true },
+      { id: "train_cross_sectional", title: "Кросс-секционная модель", builtin: true },
       { id: "example_sdk", title: "Проверочный SDK", builtin: false },
     ] } })
     if (path === "/api/jobs") {
@@ -40,6 +42,8 @@ test("runs an installed SDK algorithm and opens a built-in trainer", async ({ pa
   await expect(page.getByTestId("sdk-run-sdk-1")).toContainText("завершено")
   await expect(page.getByTestId("sdk-result")).toContainText("0.80")
   await expect(page.getByTestId("sdk-result")).toContainText("12.0%")
-  await page.getByRole("link", { name: "Открыть NoteTorch" }).click()
-  await expect(page.getByTestId("start-train")).toHaveText("Обучить NoteTorch")
+  await expect(page.getByText("NoteTorch", { exact: true })).toHaveCount(0)
+  await expect(page.getByText("Кросс-секционная модель", { exact: true })).toHaveCount(0)
+  await page.getByRole("link", { name: "Открыть лабораторию" }).click()
+  await expect(page.getByTestId("wizard-panel-1")).toBeVisible()
 })

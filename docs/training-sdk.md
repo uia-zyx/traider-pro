@@ -18,24 +18,25 @@
 ## Запуск Python API
 
 ```python
+import json
 from pathlib import Path
 from traider.sdk import TrainingContext
 from traider.sdk.application import application_pipeline
 
 pipeline = application_pipeline()
 context = TrainingContext(
-    config={"tickers": ["SBER", "LKOH", "GAZP"], "holdout_months": 12},
+    config=json.loads(Path("configs/research/portfolio-rl-moex-2026.json").read_text()),
     data_dir=Path("data"),
     checkpoint_dir=Path("checkpoints"),
     artifact_dir=Path("logs/research/run-01"),
 )
-result = pipeline.run("train_alpha_rank", context)
+result = pipeline.run("train_portfolio_rl", context)
 print(result.to_dict())
 ```
 
-Команда `traider-train list` показывает реестр. Для запуска используется `traider-train run <algorithm_id> --config config.json --data-dir data --checkpoint-dir checkpoints --artifact-dir logs/research/run-01`. Эквивалентная команда начинается с `python -m traider.sdk`. Для CLI и веб-задач `sdk-result.json` сохраняет `algorithm_id`, `ok` и `payload`. Существующие CLI-команды Rank Alpha, nested walk-forward и RL sweep используют те же адаптеры. В Лаборатории команда «Обучить LightGBM» запускает обучение и walk-forward последовательно внутри одной серверной задачи. Задача продолжает работу при закрытии вкладки.
+Команда `traider-train list` показывает реестр. Для запуска используется `traider-train run <algorithm_id> --config config.json --data-dir data --checkpoint-dir checkpoints --artifact-dir logs/research/run-01`. Эквивалентная команда начинается с `python -m traider.sdk`. Для CLI и веб-задач `sdk-result.json` сохраняет `algorithm_id`, `ok` и `payload`. Архивные CLI-команды используют те же адаптеры для воспроизведения исследований. API Лаборатории запускает текущую портфельную RL-политику и установленные расширения. Задача продолжает работу при закрытии вкладки.
 
-Основной сценарий `train_cross_sectional` доступен как штатный алгоритм в `train_sdk`. Для CLI-среды установите `traider[cross-sectional]`; в контейнере API PyTorch уже установлен. Готовая конфигурация указывает 22 акции и конец данных. [Воспроизводимый годовой прогон](reports/2026-12-09-cross-sectional-moex.md)
+Основной сценарий `train_portfolio_rl` доступен как штатный алгоритм в `train_sdk`. Для CLI-среды установите `traider[cross-sectional]`. В контейнере API PyTorch уже установлен. Конфигурация `configs/research/portfolio-rl-moex-2026.json` указывает 22 акции и конец данных.
 
 ## Подключение алгоритма
 

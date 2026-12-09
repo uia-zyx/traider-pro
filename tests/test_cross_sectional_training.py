@@ -4,7 +4,7 @@ import pytest
 
 pytest.importorskip("torch")
 
-from traider.models.cross_sectional.dataset import HORIZONS, build_panel
+from traider.models.cross_sectional.dataset import HORIZONS, RL_FEATURE_NAMES, _daily, build_panel
 from traider.models.cross_sectional.training import time_split
 
 
@@ -32,6 +32,24 @@ def test_panel_features_are_causal_and_labels_start_at_next_open():
             price[decision + 1 + horizon] / price[decision + 1] - 1
         )
     assert np.isnan(original.y[-1]).all()
+
+    full = build_panel(panel, technical_indicators=True)
+    full_modified = build_panel(modified, technical_indicators=True)
+    assert full.x.shape[-1] == len(RL_FEATURE_NAMES) == 40
+    assert np.isfinite(full.x[decision]).all()
+    assert np.allclose(full.x[:decision + 1], full_modified.x[:decision + 1], equal_nan=True)
+
+
+def test_daily_uses_reported_turnover_when_archive_prices_and_volume_use_different_units():
+    bars = pd.DataFrame({
+        "begin": pd.to_datetime(["2025-11-18 10:00", "2025-11-18 10:10"]),
+        "open": [100.0, 101.0], "high": [102.0, 104.0], "low": [98.0, 100.0],
+        "close": [101.0, 103.0], "volume": [20, 10], "value": [20_000.0, np.nan],
+    })
+    daily = _daily(bars)
+    assert daily["turnover"].iat[0] == 21_030.0
+    assert daily["open"].iat[0] == 100.0
+    assert daily["close"].iat[0] == 103.0
 
 
 def test_training_labels_finish_before_validation_and_holdout():

@@ -11,9 +11,10 @@ from traider.api.deps import get_job_manager
 from traider.api.equity import equity_series
 from traider.api.job_results import read_job_json
 from traider.api.schemas import CreateJobRequest, JobOut
-from traider.sdk.application import LEGACY_JOB_IDS, sdk_job_allowed
+from traider.sdk.application import ARCHIVED_ALGORITHM_IDS, sdk_job_allowed
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
+_RETIRED_TRAINING = ARCHIVED_ALGORITHM_IDS | {"train_alpha", "train_rl"}
 
 
 def _job_dir(job_id: str) -> Path:
@@ -26,9 +27,11 @@ def _out(job) -> JobOut:
 
 @router.post("", response_model=JobOut, status_code=201)
 def create_job(body: CreateJobRequest) -> JobOut:
+    algorithm = body.config.get("algorithm_id") if body.type == "train_sdk" else None
+    if body.type in _RETIRED_TRAINING or (isinstance(algorithm, str) and algorithm in _RETIRED_TRAINING):
+        raise HTTPException(status_code=410, detail="Обучение этого алгоритма выведено из Лаборатории")
     if body.type == "train_sdk":
-        algorithm = body.config.get("algorithm_id")
-        if not isinstance(algorithm, str) or algorithm in LEGACY_JOB_IDS or not isinstance(body.config.get("parameters", {}), dict):
+        if not isinstance(algorithm, str) or not isinstance(body.config.get("parameters", {}), dict):
             raise HTTPException(status_code=422, detail="Укажите ID установленного алгоритма и объект параметров")
         if not sdk_job_allowed(algorithm):
             raise HTTPException(status_code=404, detail="Алгоритм SDK не подключён")

@@ -1,46 +1,48 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from "vue"
 import { RouterLink } from "vue-router"
-import { ArrowDownRight, ArrowRight, ArrowUpRight, CandlestickChart, FlaskConical, Layers, Network } from "lucide-vue-next"
+import { ArrowDownRight, ArrowRight, ArrowUpRight, CandlestickChart, Layers } from "lucide-vue-next"
 import JobStrip from "@/components/desk/JobStrip.vue"
-import { api, request, type RlLeaderboard } from "@/lib/api"
+import { api, request } from "@/lib/api"
+import { isPortfolioRlJob, type PortfolioReport } from "@/lib/portfolioRl"
 import { money, num, pct, toNum } from "@/lib/format"
-import type { LabQuality } from "@/lib/labQuality"
 import { useJobsStore } from "@/stores/jobs"
 
-type NoteSummary = { holdout?: { ret?: number; sharpe?: number; n_days?: number; max_dd?: number } }
 const jobs = useJobsStore()
-const alpha = shallowRef<LabQuality["summary"] | null>(null)
-const note = shallowRef<NoteSummary | null>(null)
-const rl = shallowRef<RlLeaderboard["portfolio"] | null>(null)
+const report = shallowRef<PortfolioReport | null>(null)
+const reportLoading = ref(false)
+const reportError = ref(false)
 const account = shallowRef<Record<string, unknown> | null>(null)
 const loading = ref(true)
-const unavailable = ref(false)
+const latestRun = computed(() => jobs.jobs
+  .filter((job) => isPortfolioRlJob(job) && job.status === "completed")
+  .sort((left, right) => right.created_at.localeCompare(left.created_at))[0]?.id)
 
-const latestNote = computed(() => jobs.jobs
-  .filter((job) => job.type === "train_note_torch" && job.status === "completed")
-  .sort((a, b) => b.created_at.localeCompare(a.created_at))[0]?.id)
-
-watch(latestNote, async (id, _, invalidate) => {
+watch(latestRun, async (id, _, invalidate) => {
   const controller = new AbortController()
   invalidate(() => controller.abort())
-  note.value = null
+  report.value = null
+  reportLoading.value = Boolean(id)
+  reportError.value = false
   if (!id) return
   try {
-    note.value = await request<NoteSummary>(`/api/jobs/${encodeURIComponent(id)}/result`, { signal: controller.signal })
+    const result = await request<PortfolioReport>(`/api/jobs/${encodeURIComponent(id)}/result`, { signal: controller.signal })
+    if (!controller.signal.aborted) report.value = result
   } catch {
-    // Older runs may not have a persisted report.
+    if (!controller.signal.aborted) reportError.value = true
+  } finally {
+    if (!controller.signal.aborted) reportLoading.value = false
   }
 }, { immediate: true })
 
 onMounted(async () => {
-  const queries = await Promise.allSettled([
-    api.labQuality().then((result) => { alpha.value = result.summary ?? null }),
-    api.rlLeaderboard().then((result) => { rl.value = result.portfolio ?? null }),
-    api.liveStatus().then((result) => { account.value = result }),
-  ])
-  unavailable.value = queries.some((result) => result.status === "rejected")
-  loading.value = false
+  try {
+    account.value = await api.liveStatus()
+  } catch {
+    account.value = null
+  } finally {
+    loading.value = false
+  }
 })
 
 const accountMode = computed(() => {
@@ -51,48 +53,6 @@ const accountMode = computed(() => {
   if (mode === "real" || mode === "bcs") return "Счёт БКС"
   return "Режим без брокера"
 })
-
-const studies = computed(() => [
-  {
-    key: "note",
-    title: "Умная модель",
-    detail: "NoteTorch · портфель из выбранных акций",
-    to: { name: "lab", query: { algo: "note_torch", step: "4" } },
-    icon: Layers,
-    sharpe: note.value?.holdout?.sharpe,
-    lowerLabel: "Доходность",
-    lowerValue: pct(note.value?.holdout?.ret),
-    count: note.value?.holdout?.n_days,
-    maxDd: note.value?.holdout?.max_dd,
-    status: null,
-  },
-  {
-    key: "alpha",
-    title: "Ранжирование акций",
-    detail: "LightGBM · последовательные тестовые окна",
-    to: { name: "lab", query: { algo: "alpha", step: "4" } },
-    icon: FlaskConical,
-    sharpe: alpha.value?.oos_sharpe,
-    lowerLabel: "Торговых дней",
-    lowerValue: num(alpha.value?.oos_days, 0),
-    count: alpha.value?.oos_days,
-    maxDd: null,
-    status: null,
-  },
-  {
-    key: "rl",
-    title: "Обучение RL",
-    detail: "Политики по отдельным акциям",
-    to: { name: "lab", query: { algo: "rl", step: "4" } },
-    icon: Network,
-    sharpe: rl.value?.ok ? rl.value.sharpe : undefined,
-    lowerLabel: "Доходность",
-    lowerValue: pct(rl.value?.ok ? rl.value.ret : undefined),
-    count: rl.value?.n_days,
-    maxDd: rl.value?.ok ? rl.value.max_dd : undefined,
-    status: rl.value?.ok === false ? "Портфель не прошёл отбор" : null,
-  },
-])
 </script>
 
 <template>
@@ -105,7 +65,7 @@ const studies = computed(() => [
         </p>
         <div class="mt-5 flex flex-wrap gap-2.5">
           <RouterLink
-            :to="{ name: 'lab', query: { algo: 'note_torch', step: '1' } }"
+            :to="{ name: 'lab', query: { step: '1' } }"
             class="inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/85 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
             data-testid="home-open-lab"
           >
@@ -136,40 +96,42 @@ const studies = computed(() => [
 
     <section aria-labelledby="desk-results">
       <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-        <h2 id="desk-results" class="text-lg font-semibold">Отложенные тесты</h2>
-        <RouterLink to="/models" class="text-sm text-primary hover:underline">Каталог моделей</RouterLink>
+        <h2 id="desk-results" class="text-lg font-semibold">Отложенный тест</h2>
+        <div class="flex flex-wrap gap-3 text-sm text-primary">
+          <RouterLink to="/models" class="hover:underline">Сохранённые модели</RouterLink>
+          <RouterLink to="/sim" class="hover:underline">История симуляций</RouterLink>
+        </div>
       </div>
-      <p v-if="unavailable" class="mb-3 text-xs text-muted-foreground" role="status">Часть данных пока недоступна.</p>
-      <div class="grid gap-3 md:grid-cols-3">
-        <RouterLink
-          v-for="item in studies" :key="item.key" :to="item.to"
-          class="group flex min-h-40 flex-col rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-        >
-          <div class="flex items-start justify-between gap-2">
-            <div class="flex min-w-0 items-center gap-2">
-              <component :is="item.icon" class="size-4 shrink-0 text-primary" aria-hidden="true" />
-              <h3 class="text-sm font-semibold">{{ item.title }}</h3>
-            </div>
-            <ArrowUpRight class="size-4 shrink-0 text-muted-foreground group-hover:text-primary" aria-hidden="true" />
-          </div>
-          <p class="mt-1 text-xs text-muted-foreground">{{ item.detail }}</p>
-          <dl v-if="item.sharpe != null" class="mt-4 grid grid-cols-2 gap-3 tabular-nums">
+      <article class="rounded-xl border border-border bg-card p-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="flex items-center gap-2 text-sm font-semibold">
+            <Layers class="size-4 shrink-0 text-primary" aria-hidden="true" /> Портфельная RL‑модель
+          </h3>
+          <RouterLink v-if="latestRun" :to="{ name: 'lab', query: { step: '4', run: latestRun } }" class="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline">
+            Открыть отчёт <ArrowUpRight class="size-4" aria-hidden="true" />
+          </RouterLink>
+        </div>
+        <p v-if="reportLoading" class="mt-3 text-sm text-muted-foreground" role="status">Загрузка…</p>
+        <p v-else-if="reportError" class="mt-3 text-sm text-muted-foreground">Отчёт недоступен.</p>
+        <template v-else-if="report?.holdout">
+          <p v-if="report.status === 'rejected'" class="mt-2 text-xs text-muted-foreground">Стратегия отклонена по результатам проверки.</p>
+          <dl class="mt-3 grid grid-cols-2 gap-3 tabular-nums sm:grid-cols-3">
             <div>
               <dt class="text-xs text-muted-foreground">Sharpe</dt>
-              <dd class="mt-1 text-lg font-semibold">{{ num(item.sharpe) }}</dd>
+              <dd class="mt-1 text-lg font-semibold">{{ num(report.holdout.sharpe) }}</dd>
             </div>
             <div>
-              <dt class="text-xs text-muted-foreground">{{ item.lowerLabel }}</dt>
-              <dd class="mt-1 text-lg font-semibold">{{ item.lowerValue }}</dd>
+              <dt class="text-xs text-muted-foreground">Доходность</dt>
+              <dd class="mt-1 text-lg font-semibold">{{ pct(report.holdout.ret) }}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-muted-foreground">Макс. просадка</dt>
+              <dd class="mt-1 inline-flex items-center gap-1 text-lg font-semibold"><ArrowDownRight class="size-4" aria-hidden="true" /> {{ pct(report.holdout.max_dd) }}</dd>
             </div>
           </dl>
-          <p v-else class="mt-4 text-sm text-muted-foreground">{{ item.status || (loading ? "Загрузка…" : "Нет отчёта") }}</p>
-          <p v-if="item.maxDd != null" class="mt-2 inline-flex items-center gap-1 text-xs text-muted-foreground">
-            <ArrowDownRight class="size-3" aria-hidden="true" /> Просадка {{ pct(item.maxDd) }}
-            <span v-if="item.count">· {{ item.count }} дней</span>
-          </p>
-        </RouterLink>
-      </div>
+        </template>
+        <p v-else class="mt-3 text-sm text-muted-foreground">Пока нет результата отложенного теста.</p>
+      </article>
     </section>
   </div>
 </template>

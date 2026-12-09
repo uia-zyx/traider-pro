@@ -185,24 +185,35 @@ def _train_note_torch(context: TrainingContext) -> dict[str, Any]:
 
 
 CROSS_SECTIONAL_ID = "train_cross_sectional"
+PORTFOLIO_RL_ID = "train_portfolio_rl"
+
+
+def _portfolio_config(context: TrainingContext) -> tuple[list[str], int, str | None]:
+    cfg = context.config
+    end = cfg.get("end")
+    if end is not None and (not isinstance(end, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", end)):
+        raise ValueError("Укажите конец истории в формате YYYY-MM-DD")
+    return _symbols(cfg.get("tickers")), cfg.get("epochs", 24), end
 
 
 def _train_cross_sectional(context: TrainingContext) -> dict[str, Any]:
     from traider.models.cross_sectional.training import train_cross_sectional
 
-    cfg = context.config
-    end = cfg.get("end")
-    if end is not None and (not isinstance(end, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", end)):
-        raise ValueError("Укажите конец истории в формате YYYY-MM-DD")
-    return train_cross_sectional(
-        _symbols(cfg.get("tickers")), context.data_dir, context.artifact_dir,
-        epochs=cfg.get("epochs", 24), end=end,
-    )
+    tickers, epochs, end = _portfolio_config(context)
+    return train_cross_sectional(tickers, context.data_dir, context.artifact_dir, epochs=epochs, end=end)
+
+
+def _train_portfolio_rl(context: TrainingContext) -> dict[str, Any]:
+    from traider.models.cross_sectional.rl_training import train_portfolio_rl
+
+    tickers, epochs, end = _portfolio_config(context)
+    return train_portfolio_rl(tickers, context.data_dir, context.artifact_dir, epochs=epochs, end=end)
 
 
 def builtin_algorithms() -> tuple[TrainingAlgorithm, ...]:
     """Return the standard algorithms without importing optional training dependencies."""
     return (
+        _BuiltinAlgorithm(PORTFOLIO_RL_ID, "Портфельная RL-модель", _train_portfolio_rl),
         _BuiltinAlgorithm(CROSS_SECTIONAL_ID, "Кросс-секционная модель", _train_cross_sectional),
         _BuiltinAlgorithm("train_alpha_rank", "Rank Alpha", _train_alpha_rank),
         _BuiltinAlgorithm("nested_wf_rank", "Nested Walk-Forward Rank", _nested_wf_rank),

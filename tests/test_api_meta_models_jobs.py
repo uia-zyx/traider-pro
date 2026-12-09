@@ -116,44 +116,18 @@ def test_data_tickers_lists_local(client: TestClient):
     assert sber.get("rows") == 5
 
 
-def test_jobs_create_train_rl_sweep_config_passthrough(client: TestClient, tmp_path: Path):
-    payload = {
-        "type": "train_rl_sweep",
-        "config": {
-            "tickers": ["SBER", "LKOH"],
-            "lookback_days": 1200,
-            "interval_minutes": 30,
-            "holdout_months": 6,
-            "val_months": 4,
-            "per_ticker_models": 4,
-            "timesteps_scale": 1.0,
-            "n_envs": 8,
-            "use_alpha": True,
-        },
-    }
-    r = client.post("/api/jobs", json=payload)
-    assert r.status_code == 201, r.text
-    body = r.json()
-    assert body["type"] == "train_rl_sweep"
-    assert body["config"]["tickers"] == ["SBER", "LKOH"]
-    assert body["config"]["interval_minutes"] == 30
-    assert body["config"]["use_alpha"] is True
-    assert body["status"] in {"queued", "running", "completed", "failed", "stopped"}
-
-    listed = client.get("/api/jobs").json()
-    assert any(j["id"] == body["id"] for j in listed)
-
-    import os
-
-    job_cfg = Path(os.environ["API_JOBS_DIR"]) / body["id"] / "config.json"
-    for _ in range(40):
-        if job_cfg.exists():
-            break
-        time.sleep(0.05)
-    assert job_cfg.exists()
-    saved = json.loads(job_cfg.read_text(encoding="utf-8"))
-    assert saved["lookback_days"] == 1200
-    assert saved["per_ticker_models"] == 4
+def test_jobs_reject_retired_training(client: TestClient):
+    archived_sdk = client.post("/api/jobs", json={
+        "type": "train_sdk", "config": {"algorithm_id": "train_cross_sectional", "parameters": {}},
+    })
+    assert archived_sdk.status_code == 410, archived_sdk.text
+    for algorithm in ("train_alpha", "train_alpha_rank", "nested_wf_rank", "train_rl", "train_rl_sweep", "train_note_torch"):
+        response = client.post("/api/jobs", json={"type": algorithm, "config": {}})
+        assert response.status_code == 410, response.text
+        response = client.post("/api/jobs", json={
+            "type": "train_sdk", "config": {"algorithm_id": algorithm, "parameters": {}},
+        })
+        assert response.status_code == 410, response.text
 
 
 def test_jobs_busy_returns_409(client: TestClient, monkeypatch):
@@ -167,7 +141,7 @@ def test_jobs_busy_returns_409(client: TestClient, monkeypatch):
     monkeypatch.setattr(mgr, "create", _busy)
     r = client.post(
         "/api/jobs",
-        json={"type": "train_rl_sweep", "config": {"tickers": ["SBER"]}},
+        json={"type": "train_sdk", "config": {"algorithm_id": "train_portfolio_rl", "parameters": {}}},
     )
     assert r.status_code == 409
 

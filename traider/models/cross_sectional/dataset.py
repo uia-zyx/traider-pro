@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from traider.data.moex import load_backup_ohlcv, load_ticker_ohlcv
+from traider.models.cross_sectional.indicators import INDICATOR_NAMES, technical_indicators as calculate_indicators
 
 HORIZONS = (2, 5, 15)
 PRICE_COLUMNS = ("open", "high", "low", "close", "volume")
@@ -21,6 +22,10 @@ FEATURE_NAMES = (
     "market_volatility_20", "market_breadth_60", "relative_momentum_20",
     "relative_momentum_60", "relative_liquidity", "relative_volatility",
 )
+
+RL_FEATURE_NAMES = tuple(
+    "relative_turnover_20" if name == "relative_volume_20" else name for name in FEATURE_NAMES
+) + INDICATOR_NAMES
 
 
 @dataclass(frozen=True)
@@ -46,11 +51,17 @@ def _daily(frame: pd.DataFrame) -> pd.DataFrame:
     bars = bars.dropna(subset=["date"])
     columns = list(PRICE_COLUMNS)
     bars[columns] = bars[columns].apply(pd.to_numeric, errors="coerce")
+    if "value" in bars:
+        reported = pd.to_numeric(bars["value"], errors="coerce")
+        bars["turnover"] = reported.where(np.isfinite(reported) & reported.gt(0))
+    else:
+        bars["turnover"] = np.nan
+    bars["turnover"] = bars["turnover"].fillna(bars["close"] * bars["volume"])
     valid = (bars[["open", "high", "low", "close"]] > 0).all(axis=1) & (bars["volume"] >= 0)
     bars = bars.loc[valid]
     daily = bars.groupby("date").agg(
         open=("open", "first"), high=("high", "max"), low=("low", "min"),
-        close=("close", "last"), volume=("volume", "sum"),
+        close=("close", "last"), volume=("volume", "sum"), turnover=("turnover", "sum"),
     )
     return daily.loc[daily["volume"] > 0]
 
@@ -76,7 +87,9 @@ def _load_daily(ticker: str, root: Path, end: pd.Timestamp) -> tuple[pd.DataFram
     return _daily(fetched), "moex_daily"
 
 
-def load_panel(tickers: list[str], root: Path, *, end: str | None = None) -> DailyPanel:
+def load_panel(
+    tickers: list[str], root: Path, *, end: str | None = None, technical_indicators: bool = False,
+) -> DailyPanel:
     last_closed = _last_closed_day()
     last = min(pd.Timestamp(end).normalize(), last_closed) if end else last_closed
     frames: dict[str, pd.DataFrame] = {}
@@ -118,10 +131,12 @@ def load_panel(tickers: list[str], root: Path, *, end: str | None = None) -> Dai
         if len(jumps):
             when = ", ".join(jumps.index.strftime("%Y-%m-%d"))
             raise ValueError(f"{ticker}: скачок цены {when}. Проверьте корпоративные действия и загрузите скорректированный ряд.")
-    return build_panel(panel, coverage=coverage)
+    return build_panel(panel, coverage=coverage, technical_indicators=technical_indicators)
 
 
-def build_panel(panel: pd.DataFrame, *, coverage: dict | None = None) -> DailyPanel:
+def build_panel(
+    panel: pd.DataFrame, *, coverage: dict | None = None, technical_indicators: bool = False,
+) -> DailyPanel:
     dates = pd.DatetimeIndex(panel.index)
     fields = {name: panel.xs(name, axis=1, level=1) for name in PRICE_COLUMNS}
     open_, high, low, close, volume = (fields[name] for name in PRICE_COLUMNS)
@@ -129,7 +144,11 @@ def build_panel(panel: pd.DataFrame, *, coverage: dict | None = None) -> DailyPa
     intraday = close / open_ - 1
     spread = (high - low) / close
     volatility = {period: returns[1].rolling(period, min_periods=period // 2).std() for period in (20, 60)}
-    liquidity = np.log1p((close * volume).rolling(20, min_periods=10).median())
+    turnover = close * volume
+    if technical_indicators and "turnover" in panel.columns.get_level_values(1):
+        turnover = panel.xs("turnover", axis=1, level=1)
+    activity = turnover if technical_indicators else volume
+    liquidity = np.log1p(turnover.rolling(20, min_periods=10).median())
     breadth = returns[60].gt(0).where(returns[60].notna()).mean(axis=1)
     market_return = returns[1].median(axis=1)
 
@@ -143,13 +162,15 @@ def build_panel(panel: pd.DataFrame, *, coverage: dict | None = None) -> DailyPa
         *(returns[period].to_numpy() for period in (1, 5, 20, 60, 120)),
         (open_ / close.shift(1) - 1).to_numpy(), intraday.to_numpy(), spread.to_numpy(),
         ((close - low) / (high - low).replace(0, np.nan) - 0.5).to_numpy(),
-        np.log(volume / volume.rolling(20, min_periods=10).median()).to_numpy(),
+        np.log(activity / activity.rolling(20, min_periods=10).median()).to_numpy(),
         liquidity.to_numpy(), volatility[20].to_numpy(), volatility[60].to_numpy(),
         (close / high.rolling(60, min_periods=40).max() - 1).to_numpy(),
         across(returns[5].median(axis=1)), across(returns[20].median(axis=1)),
         across(market_return.rolling(20, min_periods=10).std()), across(breadth),
         relative(returns[20]), relative(returns[60]), relative(liquidity), relative(volatility[20]),
     ]
+    if technical_indicators:
+        features.extend(indicator.to_numpy() for indicator in calculate_indicators(high, low, close, turnover))
     x = np.stack(features, axis=2).astype(np.float32)
     y = np.stack([(open_.shift(-1 - horizon) / open_.shift(-1) - 1).to_numpy() for horizon in HORIZONS], axis=2)
     x[~np.isfinite(x)] = np.nan

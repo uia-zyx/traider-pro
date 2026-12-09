@@ -53,7 +53,7 @@ const router = createRouter({
     {
       path: "/rl",
       name: "rl",
-      redirect: { name: "lab", query: { algo: "rl", step: "3" } },
+      redirect: { name: "lab", query: { algo: "portfolio_rl", step: "3" } },
     },
     {
       path: "/training/algorithms",

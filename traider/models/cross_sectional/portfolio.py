@@ -85,6 +85,8 @@ class PortfolioResult:
             "n_trades": self.n_orders,
             "n_orders": self.n_orders,
             "turnover": self.turnover,
+            "average_exposure": float(self.weights.sum(axis=1).mean()),
+            "invested_sessions": int(np.count_nonzero(self.weights.sum(axis=1) > 1e-8)),
             "fees_paid": self.fees_paid,
             "slippage_paid": self.slippage_paid,
             "estimated_exit_cost": self.estimated_exit_cost,
@@ -188,6 +190,7 @@ def simulate_portfolio(
     dates: Sequence[Any],
     *,
     config: PortfolioConfig | None = None,
+    exposure_scale: np.ndarray | None = None,
     market_breadth: np.ndarray | None = None,
     tickers: Sequence[str] | None = None,
 ) -> PortfolioResult:
@@ -226,6 +229,12 @@ def simulate_portfolio(
         raise ValueError("market_breadth must contain one value per date")
     if cfg.min_market_breadth is not None and breadth is None:
         raise ValueError("market_breadth is required when the breadth filter is enabled")
+    if exposure_scale is not None:
+        exposure_scale = np.asarray(exposure_scale, dtype=np.float64)
+        if exposure_scale.shape != (n_days,) or not np.isfinite(exposure_scale).all() or (
+            (exposure_scale < 0) | (exposure_scale > 1)
+        ).any():
+            raise ValueError("exposure_scale must contain one fraction in [0, 1] per date")
     valid_open = np.isfinite(opening) & (opening > 0)
     valid_close = np.isfinite(closing) & (closing > 0)
     fee = cfg.fee_bps / 10_000
@@ -279,6 +288,11 @@ def simulate_portfolio(
                     _target_weights(scores[signal_day], valid_close[signal_day], cfg)
                     if breadth_ok else np.zeros(n_assets)
                 )
+                exposure = cfg.max_exposure
+                if exposure_scale is not None:
+                    scale = exposure_scale[signal_day]
+                    target *= scale
+                    exposure *= scale
                 missing = (target > 0) & ~valid_open[i] & ~frozen
                 if missing.any():
                     unavailable = np.flatnonzero(missing)
@@ -295,7 +309,7 @@ def simulate_portfolio(
                     tradable_values = np.where(frozen, 0.0, old_values)
                     new_values = _allocate_with_frozen(
                         nav, tradable_values, target, frozen_value,
-                        cfg.max_exposure, buy_rate, sell_rate,
+                        exposure, buy_rate, sell_rate,
                     )
                     new_values[frozen] = old_values[frozen]
                 else:
@@ -320,7 +334,7 @@ def simulate_portfolio(
                     blocked_sale_samples.extend(
                         (date, names[j]) for j in sellers[: 20 - len(blocked_sale_samples)]
                     )
-                    frozen_breaches += int(frozen_value > cfg.max_exposure * post_open_equity[i] + nav * 1e-12)
+                    frozen_breaches += int(frozen_value > exposure * post_open_equity[i] + nav * 1e-12)
                     # Preserve the frozen share count exactly, even after repeated halts.
                     shares[~frozen] = new_values[~frozen] / prices[~frozen]
                 else:
