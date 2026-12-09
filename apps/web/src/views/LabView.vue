@@ -5,19 +5,21 @@ import { RouterLink, useRoute, useRouter } from "vue-router"
 import Button from "@/components/ui/Button.vue"
 import Input from "@/components/ui/Input.vue"
 import Panel from "@/components/desk/Panel.vue"
-import LabPortfolioRlTraining from "@/components/training/LabPortfolioRlTraining.vue"
+import LabModelTraining from "@/components/training/LabModelTraining.vue"
 import JobStrip from "@/components/desk/JobStrip.vue"
 import DataTable from "@/components/desk/DataTable.vue"
 import Select from "@/components/ui/Select.vue"
 import TickerPicker from "@/components/TickerPicker.vue"
 import { api } from "@/lib/api"
 import {
+  LAB_ALGORITHMS,
   PORTFOLIO_RL_MAX_TICKERS,
   PORTFOLIO_RL_MOEX_TICKERS,
   portfolioJobTickers,
   portfolioTickers,
   portfolioUniverseError,
-  isPortfolioRlJob,
+  labTrainingAlgorithm,
+  type LabAlgorithm,
   matchesPortfolioTickers,
 } from "@/lib/portfolioRl"
 import { clampStep, type WizardStep } from "@/lib/trainWizard"
@@ -30,6 +32,11 @@ const router = useRouter()
 const jobs = useJobsStore()
 const lab = useLabStore()
 const step = ref<WizardStep>(1)
+const algorithm = ref<LabAlgorithm>("portfolio_rl")
+const model = computed(() => LAB_ALGORITHMS[algorithm.value])
+const isPortfolio = computed(() => algorithm.value === "portfolio_rl")
+const algorithmOptions = ["portfolio_rl", "note_torch"] as const
+const isLabAlgorithm = (value: unknown): value is LabAlgorithm => value === "portfolio_rl" || value === "note_torch"
 const steps = [
   { id: 1, title: "Акции" },
   { id: 2, title: "Алгоритм" },
@@ -91,7 +98,7 @@ const intervalOptions = [
   { value: "1d", label: "1 день" },
 ]
 
-const universeError = computed(() => portfolioUniverseError(lab.tickers))
+const universeError = computed(() => portfolioUniverseError(lab.tickers, algorithm.value))
 const stepOk = computed(() => {
   if (step.value === 1) return lab.tickers.length > 0 && !importingTickers.value
   if (step.value === 2) return !universeError.value
@@ -99,7 +106,7 @@ const stepOk = computed(() => {
 })
 const matchingJob = computed(() => {
   const job = jobs.running ?? jobs.active
-  return !!job && isPortfolioRlJob(job) && matchesPortfolioTickers(portfolioJobTickers(job), lab.tickers)
+  return !!job && labTrainingAlgorithm(job) === algorithm.value && matchesPortfolioTickers(portfolioJobTickers(job), lab.tickers)
 })
 
 function goToStep(target: WizardStep) {
@@ -107,10 +114,15 @@ function goToStep(target: WizardStep) {
   if (route.query.run && target !== 4) {
     const query = { ...route.query }
     delete query.run
-    void router.replace({ query: { ...query, step: String(target) } })
+    void router.replace({ query: { ...query, algo: algorithm.value, step: String(target) } })
   } else if (typeof route.query.step === "string" && route.query.step !== String(target)) {
-    void router.replace({ query: { ...route.query, step: String(target) } })
+    void router.replace({ query: { ...route.query, algo: algorithm.value, step: String(target) } })
   }
+}
+
+function chooseAlgorithm(nextAlgorithm: LabAlgorithm) {
+  algorithm.value = nextAlgorithm
+  if (route.query.algo !== nextAlgorithm) void router.replace({ query: { ...route.query, algo: nextAlgorithm } })
 }
 
 function next() {
@@ -124,12 +136,13 @@ function back() {
 function toggleScreenTicker(t: string) {
   const u = t.toUpperCase()
   if (lab.tickers.includes(u)) lab.tickers = lab.tickers.filter((x) => x !== u)
-  else if (lab.tickers.length < PORTFOLIO_RL_MAX_TICKERS) lab.tickers = [...lab.tickers, u]
+  else if (!isPortfolio.value || lab.tickers.length < PORTFOLIO_RL_MAX_TICKERS) lab.tickers = [...lab.tickers, u]
 }
 
 function chooseScreened() {
   const tickers = screenRows.value.map((row) => row.ticker)
-  lab.tickers = portfolioTickers(tickers).slice(0, PORTFOLIO_RL_MAX_TICKERS)
+  const deduped = portfolioTickers(tickers)
+  lab.tickers = isPortfolio.value ? deduped.slice(0, PORTFOLIO_RL_MAX_TICKERS) : deduped
 }
 
 async function runMoexScreen() {
@@ -202,7 +215,7 @@ async function importSavedTickers() {
     screenMessage.value = lab.tickers.length ? "Загружен список бумаг из терминала." : "Список бумаг в терминале пуст."
     const query = { ...route.query }
     delete query.universe
-    if (typeof query.algo === "string") query.algo = "portfolio_rl"
+    if (typeof query.algo === "string" && !isLabAlgorithm(query.algo)) query.algo = "portfolio_rl"
     if (typeof query.step === "string") query.step = "1"
     await router.replace({ path: route.path, query })
   } catch (issue) {
@@ -216,6 +229,8 @@ onMounted(() => {
   try {
     const savedStep = route.query.step ?? sessionStorage.getItem("traider.lab.step")
     if (savedStep) step.value = clampStep(Number(savedStep))
+    const selected = route.query.algo ?? sessionStorage.getItem("traider.lab.algo.v2")
+    if (isLabAlgorithm(selected)) algorithm.value = selected
   } catch {
     /* Session storage may be unavailable. */
   }
@@ -225,11 +240,16 @@ onMounted(() => {
 })
 
 watch(() => route.query.universe, () => void importSavedTickers())
-watch(() => route.query.algo, (algo) => {
-  if (typeof algo === "string" && algo !== "portfolio_rl" && route.query.universe !== "saved") {
+watch(() => route.query.algo, (value) => {
+  if (isLabAlgorithm(value)) algorithm.value = value
+  else if (typeof value === "string" && route.query.universe !== "saved") {
+    algorithm.value = "portfolio_rl"
     void router.replace({ query: { ...route.query, algo: "portfolio_rl" } })
   }
 }, { immediate: true })
+watch(algorithm, (value) => {
+  try { sessionStorage.setItem("traider.lab.algo.v2", value) } catch { /* Session storage may be unavailable. */ }
+})
 watch(() => route.query.step, (stepQuery) => {
   if (typeof stepQuery === "string") step.value = clampStep(Number(stepQuery))
 })
@@ -246,7 +266,7 @@ watch(step, (value) => {
   <div class="flex w-full flex-col gap-4 pb-8" data-testid="lab-wizard">
     <header>
       <h1 class="text-xl font-semibold tracking-tight">Лаборатория</h1>
-      <p class="mt-1 text-sm text-muted-foreground">Выберите акции, обучите портфельную RL‑модель и проверьте её перед переходом в терминал.</p>
+      <p class="mt-1 text-sm text-muted-foreground">Выберите акции и алгоритм, обучите модель и проверьте её на отложенных данных.</p>
     </header>
 
     <p v-if="importError" class="text-xs text-destructive" role="alert">Список терминала недоступен. {{ importError }}</p>
@@ -278,10 +298,10 @@ watch(step, (value) => {
             <TickerPicker
               v-model="lab.tickers"
               :auto-defaults="false"
-              :max="PORTFOLIO_RL_MAX_TICKERS"
+              :max="isPortfolio ? PORTFOLIO_RL_MAX_TICKERS : 0"
               :enable-fetch="false"
               label="Список обучения"
-              hint="Выберите 15–30 разных акций MOEX."
+              :hint="isPortfolio ? 'Для портфельной RL‑модели нужны 15–30 разных акций MOEX.' : 'Для NoteTorch нужны хотя бы две разные акции MOEX.'"
             />
             <p v-if="importingTickers" class="text-xs text-muted-foreground" role="status">Загружаем список…</p>
             <p v-if="screenError" class="text-xs text-destructive" role="alert">{{ screenError }}</p>
@@ -316,7 +336,7 @@ watch(step, (value) => {
                 <p v-if="screenMessage" class="text-xs text-muted-foreground" role="status">{{ screenMessage }}</p>
                 <DataTable v-if="screenTable.length" class="max-h-64" :columns="screenCols" :rows="screenTable" dense data-testid="lab-screen-table">
                   <template #cell-pick="{ row, value }">
-                    <input type="checkbox" :checked="value === true" :disabled="value !== true && lab.tickers.length >= PORTFOLIO_RL_MAX_TICKERS" :aria-label="`Выбрать ${row.ticker}`" @change="toggleScreenTicker(String(row.ticker))" />
+                    <input type="checkbox" :checked="value === true" :disabled="isPortfolio && value !== true && lab.tickers.length >= PORTFOLIO_RL_MAX_TICKERS" :aria-label="`Выбрать ${row.ticker}`" @change="toggleScreenTicker(String(row.ticker))" />
                   </template>
                 </DataTable>
               </div>
@@ -328,10 +348,20 @@ watch(step, (value) => {
 
         <Panel v-else-if="step === 2" title="Алгоритм обучения" data-testid="wizard-panel-2">
           <div class="space-y-3">
-            <div class="rounded-md border border-primary/50 bg-primary/10 p-3" data-testid="lab-algo">
-              <h2 class="text-sm font-medium">Портфельная RL‑модель</h2>
-              <p class="text-xs text-muted-foreground">Одна общая политика анализирует 15–30 выбранных акций и распределяет капитал между ними. Она может оставить часть или весь капитал в деньгах.</p>
-            </div>
+            <fieldset class="grid gap-2 sm:grid-cols-2" data-testid="lab-algo">
+              <legend class="sr-only">Алгоритм обучения</legend>
+              <label
+                v-for="slug in algorithmOptions" :key="slug"
+                class="flex cursor-pointer items-start gap-2 rounded-md border p-3"
+                :class="algorithm === slug ? 'border-primary/50 bg-primary/10' : 'border-border'"
+              >
+                <input type="radio" name="lab-algorithm" :value="slug" :checked="algorithm === slug" :aria-label="LAB_ALGORITHMS[slug].title" class="mt-1 shrink-0" @change="chooseAlgorithm(slug)" />
+                <span>
+                  <span class="block text-sm font-medium">{{ LAB_ALGORITHMS[slug].title }}</span>
+                  <span class="block text-xs text-muted-foreground">{{ LAB_ALGORITHMS[slug].description }}</span>
+                </span>
+              </label>
+            </fieldset>
             <p v-if="universeError" class="text-xs text-destructive" role="alert">
               {{ universeError }} <button type="button" class="text-primary underline" @click="goToStep(1)">Выбрать акции</button>
             </p>
@@ -342,12 +372,12 @@ watch(step, (value) => {
           </div>
         </Panel>
 
-        <Panel v-else-if="step === 3" title="Обучение · Портфельная RL‑модель" data-testid="wizard-panel-3">
+        <Panel v-else-if="step === 3" :title="`Обучение · ${model.title}`" data-testid="wizard-panel-3">
           <p class="mb-3 break-words text-sm">{{ portfolioTickers(lab.tickers).join(", ") || "Акции не выбраны" }}</p>
-          <LabPortfolioRlTraining :tickers="lab.tickers" @pick-tickers="goToStep(1)" />
+          <LabModelTraining :tickers="lab.tickers" :algorithm="algorithm" @pick-tickers="goToStep(1)" />
         </Panel>
         <div v-else-if="step === 4" data-testid="wizard-panel-4">
-          <LabPortfolioRlReport :tickers="lab.tickers" :preferred-run="typeof route.query.run === 'string' ? route.query.run : undefined" @train="goToStep(3)" />
+          <LabPortfolioRlReport :tickers="lab.tickers" :algorithm="algorithm" :preferred-run="typeof route.query.run === 'string' ? route.query.run : undefined" @train="goToStep(3)" />
         </div>
         <Panel v-else title="Торговля" data-testid="wizard-panel-5">
           <div class="space-y-4">
@@ -370,7 +400,7 @@ watch(step, (value) => {
               </RouterLink>
               <div class="rounded-md border border-border p-3">
                 <Button type="button" size="sm" variant="outline" disabled data-testid="lab-trade-auto">Автоматическая торговля</Button>
-                <p class="mt-1 text-xs text-muted-foreground">Портфельная RL‑модель пока доступна для обучения и симуляции.</p>
+                <p class="mt-1 text-xs text-muted-foreground">{{ model.title }} доступна для обучения и симуляции.</p>
               </div>
             </div>
           </div>
@@ -386,7 +416,7 @@ watch(step, (value) => {
           </Button>
         </div>
 
-        <JobStrip v-if="matchingJob" :job-types="['train_sdk']" />
+        <JobStrip v-if="matchingJob" :job-types="['train_sdk', 'train_note_torch']" />
         <p v-else-if="jobs.running" class="text-xs text-muted-foreground" role="status">Дождитесь завершения текущей задачи, чтобы запустить обучение.</p>
     </div>
   </div>

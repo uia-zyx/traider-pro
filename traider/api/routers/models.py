@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from traider.api.deps import checkpoint_dir, log_dir
 from traider.api.equity import equity_series
 from traider.api.job_results import read_job_json
+from traider.api.model_catalog import list_catalog, resolve_catalog_model
 
 router = APIRouter(prefix="/models", tags=["models"])
 
@@ -124,6 +126,37 @@ def list_models(kind: str | None = None) -> list[dict]:
     if kind:
         items = [m for m in items if m.get("kind") == kind]
     return items
+
+
+@router.get("/catalog")
+def model_catalog() -> list[dict]:
+    return list_catalog(_discover_models())
+
+
+class CatalogScore(BaseModel):
+    id: str = Field(min_length=1, max_length=240)
+    tickers: list[str] | None = None
+    lookback_days: int = Field(default=400, ge=60, le=2000)
+    series_ticker: str | None = None
+    series_limit: int = Field(default=800, ge=50, le=12000)
+
+
+@router.post("/catalog/score")
+def score_catalog_model(body: CatalogScore) -> dict:
+    from traider.live.auto import get_auto_engine
+
+    entry, path = resolve_catalog_model(body.id, "signal")
+    signal = "note_torch" if entry["kind"] == "note_torch" else "alpha"
+    try:
+        result = get_auto_engine().score(
+            model_path=path, tickers=body.tickers, lookback_days=body.lookback_days,
+            series_ticker=body.series_ticker, series_limit=body.series_limit, signal=signal,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except (RuntimeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {**{key: value for key, value in result.items() if key != "model_path"}, "model": entry["id"]}
 
 
 @router.get("/rl/leaderboard")

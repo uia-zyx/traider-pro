@@ -50,6 +50,37 @@ def test_daily_sharpe_uses_session_closes(note_mods):
     assert metrics["max_dd"] == pytest.approx(0.99 / 1.9 - 1.0)
 
 
+def test_validation_windows_chain_returns_at_session_boundaries(note_mods):
+    _, _, note_run = note_mods
+    equity = [1.0, 1.01, 1.03, 1.04, 1.08, 1.07, 1.10, 1.13, 1.14, 1.19]
+    days = np.array([1, 1, 2, 3, 3, 4, 5, 6, 6])
+    windows = note_run._session_subwindows(equity, days, 3)
+    assert [window["n_days"] for window in windows] == [2, 2, 2]
+    assert [window["ret"] for window in windows] == pytest.approx([
+        1.04 - 1, 1.10 / 1.04 - 1, 1.19 / 1.10 - 1,
+    ])
+    assert np.prod([1 + window["ret"] for window in windows]) == pytest.approx(equity[-1])
+
+
+def test_robust_validation_requires_positive_median_return_and_excess(note_mods):
+    _, _, note_run = note_mods
+    base = {"ret": 0.1, "sharpe": 2.0, "max_dd": -0.08, "n_trades": 14, "active_bar_frac": 0.5}
+    benchmark = [{"ret": 0.02}] * 3
+    one_good_window = {**base, "subwindows": [
+        {"ret": -0.04, "sharpe": -0.5}, {"ret": 0.2, "sharpe": 6.0}, {"ret": -0.02, "sharpe": -0.5},
+    ]}
+    steady_outperformance = {**base, "subwindows": [
+        {"ret": 0.04, "sharpe": 1.2}, {"ret": 0.03, "sharpe": 1.5}, {"ret": 0.01, "sharpe": 0.6},
+    ]}
+    misses_benchmark = {**base, "subwindows": [
+        {"ret": 0.015, "sharpe": 1.2}, {"ret": 0.012, "sharpe": 1.5}, {"ret": 0.05, "sharpe": 0.5},
+    ]}
+    assert note_run._score_validation(one_good_window)[0] is True
+    assert note_run._score_robust_validation(one_good_window, benchmark)[0] is False
+    assert note_run._score_robust_validation(misses_benchmark, benchmark)[0] is False
+    assert note_run._score_robust_validation(steady_outperformance, benchmark)[0] is True
+
+
 def test_note_reports_all_missing_selected_tickers(note_mods, tmp_path):
     features, _, _ = note_mods
     with pytest.raises(FileNotFoundError, match="LKOH, SBER, GAZP"):
@@ -252,6 +283,34 @@ def test_env_reward_is_clipped(note_mods):
     _, reward, _ = env.step(actions)
     assert float(reward.max()) <= 8.0 + 1e-5
     assert float(reward.min()) >= -8.0 - 1e-5
+
+
+def test_held_decision_reproduces_bar_fills_and_stops_at_episode_end(note_mods):
+    _, note_arch, _ = note_mods
+    prices = torch.tensor([[100.0 + 0.1 * k, 100.0 - 0.1 * k] for k in range(40)])
+    opens = prices + torch.tensor([0.05, -0.07])
+    borrow = torch.zeros(40)
+    borrow[10] = 0.001
+    features = torch.zeros(40, 2, 1)
+    env_options = {
+        "num_envs": 1, "window_size": 5, "ep_len": 6, "max_slots": 2,
+        "open_prices": opens, "borrow_fractions": borrow,
+    }
+    per_bar = note_arch.VectorizedMoexEnv(features, prices, **env_options)
+    held = note_arch.VectorizedMoexEnv(features, prices, **env_options)
+    per_bar.t.fill_(8)
+    held.t.fill_(8)
+    action = torch.tensor([[2, 0]])
+    rewards = [per_bar.step(action)[1] for _ in range(3)]
+    _, reward, done = held.step_held(action, 3)
+    assert not bool(done[0])
+    torch.testing.assert_close(reward, torch.stack(rewards).sum(dim=0) / np.sqrt(3))
+    for field in ("t", "equity", "pos", "entry_price", "time_in_pos", "max_pnl"):
+        torch.testing.assert_close(getattr(held, field), getattr(per_bar, field))
+    _, _, done = held.step_held(action, 3)
+    assert bool(done[0])
+    assert held.step_count.tolist() == [0]
+    assert held.equity.tolist() == [1.0]
 
 
 def test_build_panel_variable_n_if_data(note_mods):

@@ -10,7 +10,7 @@ import DataTable from "@/components/desk/DataTable.vue"
 import ConfirmBar from "@/components/desk/ConfirmBar.vue"
 import OhlcChart from "@/components/charts/OhlcChart.vue"
 import TrainWfTimeChart from "@/components/charts/TrainWfTimeChart.vue"
-import { api, type Candle, type TickerInfo } from "@/lib/api"
+import { api, type Candle, type ModelCatalogEntry, type TickerInfo } from "@/lib/api"
 import type { LabQuality } from "@/lib/labQuality"
 import { TIMEFRAMES } from "@/lib/utils"
 import type { ChartBarClick } from "@/components/charts/LwChart.vue"
@@ -19,9 +19,10 @@ import { useModelsStore } from "@/stores/models"
 const props = withDefaults(
   defineProps<{
     /** Dedicated workspace: model α/RL, LLM news, or legacy mixed */
-    algo?: "model" | "llm" | "all"
+    algo?: "manual" | "model" | "llm" | "all"
     /** Trade shell owns connect — compress session chrome */
     embedded?: boolean
+    catalogModel?: ModelCatalogEntry | null
   }>(),
   { algo: "all", embedded: false },
 )
@@ -116,6 +117,7 @@ const simFloorBar = ref(4)
 let simPlayTimer: number | undefined
 
 const models = useModelsStore()
+const scoreModel = computed(() => props.embedded ? props.catalogModel : models.selected)
 const scoreBusy = ref(false)
 const scoreRows = shallowRef<Array<{ ticker: string; score: number; close?: number | null; time?: number | null }>>([])
 const scoreSeries = shallowRef<Array<{ time: number; score: number }>>([])
@@ -456,13 +458,19 @@ const selectedScore = computed(() => {
   return null
 })
 
+const catalogRankScore = computed(() => props.embedded && props.catalogModel?.algorithm_id === "train_alpha_rank")
+
+function scoreLabel(value: number) {
+  return catalogRankScore.value ? value.toFixed(3) : `${formatScorePct(value)}%`
+}
+
 const modelAdvice = computed(() => {
   const s = selectedScore.value?.score
   if (s == null || !Number.isFinite(s)) {
     return {
       side: "—" as const,
       label: "нет оценки",
-      detail: models.selected
+      detail: scoreModel.value
         ? scoreBusy.value
           ? "Считаем оценку…"
           : scoreSeries.value.length
@@ -473,7 +481,15 @@ const modelAdvice = computed(() => {
       pct: null as number | null,
     }
   }
-  // alpha score ~ probability of up-move in [0,1]; одна точность везде
+  if (catalogRankScore.value) {
+    return {
+      side: "—" as const,
+      label: "Ранговый скор",
+      detail: `Скор модели: ${scoreLabel(s)}`,
+      tone: "muted" as const,
+      pct: null as number | null,
+    }
+  }
   const pct = Math.round(s * 1000) / 10
   if (s >= 0.58) {
     return {
@@ -506,7 +522,7 @@ const modelAdvice = computed(() => {
 const chartScoreMarkers = computed(() => {
   const c = cursorCandle()
   const sc = scoreAtTime(c?.time)
-  if (c?.time == null || sc == null) return []
+  if (c?.time == null || sc == null || catalogRankScore.value) return []
   const side: "buy" | "sell" | "hold" =
     sc >= 0.58 ? "buy" : sc <= 0.42 ? "sell" : "hold"
   return [
@@ -520,12 +536,14 @@ const chartScoreMarkers = computed(() => {
 })
 
 function activeTradeSignal(): string {
+  if (props.embedded) return "alpha"
   if (typeof localStorage === "undefined") return "alpha"
   return localStorage.getItem("traider_trade_signal") || "alpha"
 }
 
 function canRequestScore(): boolean {
-  return activeTradeSignal() !== "alpha" || Boolean(models.selected)
+  if (props.embedded) return isModelAlgo.value && Boolean(props.catalogModel?.capabilities.signal)
+  return activeTradeSignal() !== "alpha" || Boolean(scoreModel.value)
 }
 
 let scoreRefreshQueued = false
@@ -537,7 +555,7 @@ function maybeRefreshStaleScore() {
   if (scoreAtTime(c.time) != null) return
   // один тихий пересчёт на (тикер, сигнал/модель, TF, последняя свеча) — иначе спам при скраббинге вне покрытия ряда
   const last = candles.value[candles.value.length - 1]?.time
-  const modelKey = models.selected?.id ?? models.selected?.path ?? activeTradeSignal()
+  const modelKey = scoreModel.value?.id ?? activeTradeSignal()
   const key = `${selected.value}|${modelKey}|${chartInterval.value}|${last}`
   if (key === scoreRefreshKey) return
   scoreRefreshKey = key
@@ -576,11 +594,12 @@ let scoreReqSeq = 0
 async function refreshModelScore(opts?: { quiet?: boolean; force?: boolean }) {
   const tradeSignal = activeTradeSignal()
   const isFrontier = tradeSignal !== "alpha"
-  const m = models.selected
-  if (!isFrontier && !m) {
-    scoreError.value = "Нет модели — выберите «Своя» и checkpoint в шапке"
+  const m = scoreModel.value
+  if (!canRequestScore()) {
+    scoreError.value = "Выберите модель с доступным сигналом"
     scoreNote.value = ""
     scoreSeries.value = []
+    scoreRows.value = []
     return
   }
   if (scoreBusy.value && !opts?.force) {
@@ -590,7 +609,7 @@ async function refreshModelScore(opts?: { quiet?: boolean; force?: boolean }) {
 
   const seq = ++scoreReqSeq
   const reqTicker = selected.value.toUpperCase()
-  const reqModel = m?.id ?? m?.path ?? tradeSignal
+  const reqModel = m?.id ?? tradeSignal
   scoreBusy.value = true
   scoreError.value = ""
   try {
@@ -603,27 +622,36 @@ async function refreshModelScore(opts?: { quiet?: boolean; force?: boolean }) {
         ? fromModel
         : [selected.value.toUpperCase(), ...watchList.value.map((t) => t.toUpperCase()), "SBER", "LKOH"]
     ).filter((v, i, a) => a.indexOf(v) === i)
-    if (!tickers.includes(selected.value.toUpperCase())) {
-      tickers.unshift(selected.value.toUpperCase())
+    if (props.embedded && fromModel.length && !fromModel.includes(reqTicker)) {
+      scoreRows.value = []
+      scoreSeries.value = []
+      scoreNote.value = ""
+      scoreError.value = `${reqTicker} отсутствует в списке модели`
+      return
     }
+    if (!tickers.includes(reqTicker)) tickers.unshift(reqTicker)
     // Frontier PCA/models are fit on a fixed universe — don't pad with α-model tickers.
     const scoreTickers = isFrontier
       ? [selected.value.toUpperCase(), ...tickers].filter((v, i, a) => a.indexOf(v) === i).slice(0, 12)
       : tickers
-    const res = await api.autoLiveScore({
-      model: m ? String(m.path || m.id) : undefined,
+    const scoreRequest = {
       tickers: scoreTickers,
-      // совпадает с окном симуляции + запас на фичи
       lookback_days: Math.max(400, TRAIN_SIM_LOOKBACK_DAYS + 60),
-      series_ticker: selected.value.toUpperCase(),
+      series_ticker: reqTicker,
       series_limit: 12_000,
-      signal: isFrontier ? tradeSignal : "alpha",
-    })
+    }
+    const res = props.embedded && m
+      ? await api.scoreCatalogModel(m.id, scoreRequest)
+      : await api.autoLiveScore({
+        ...scoreRequest,
+        model: models.selected?.path || models.selected?.id,
+        signal: isFrontier ? tradeSignal : "alpha",
+      })
     // ответ устарел (сменили тикер/модель или запустили новый расчёт) — не затираем актуальный ряд
     if (
       seq !== scoreReqSeq ||
       reqTicker !== selected.value.toUpperCase() ||
-      reqModel !== (models.selected?.id ?? models.selected?.path ?? tradeSignal)
+      reqModel !== (scoreModel.value?.id ?? tradeSignal)
     ) {
       return
     }
@@ -646,13 +674,13 @@ async function refreshModelScore(opts?: { quiet?: boolean; force?: boolean }) {
     if (simActive.value || replayMode.value) {
       syncSimMessage()
     } else if (hit) {
-      scoreNote.value = `Оценка ${hit.ticker}: ${(hit.score * 100).toFixed(1)}%`
+      scoreNote.value = `Оценка ${hit.ticker}: ${scoreLabel(hit.score)}`
       if (!opts?.quiet) {
         message.value = `${modelAdvice.value.label}: ${modelAdvice.value.detail}`
       }
     } else if (scoreSeries.value.length) {
       const last = scoreSeries.value[scoreSeries.value.length - 1]!
-      scoreNote.value = `Оценка ${selected.value}: ${(last.score * 100).toFixed(1)}% (ряд ${scoreSeries.value.length})`
+      scoreNote.value = `Оценка ${selected.value}: ${scoreLabel(last.score)} (ряд ${scoreSeries.value.length})`
     } else {
       scoreNote.value = `Считано ${scoreRows.value.length} тикеров — ${selected.value} нет в выборке модели`
     }
@@ -1340,10 +1368,8 @@ async function startSimulation() {
     message.value = "Сначала дождитесь текущей оценки модели…"
     return
   }
-  const tradeSignal = activeTradeSignal()
-  const isFrontier = tradeSignal !== "alpha"
-  if (!isFrontier && !models.selected) {
-    error.value = "Для вкладки «Своя» выберите checkpoint в шапке"
+  if (!canRequestScore()) {
+    error.value = "Выберите модель с доступным сигналом"
     return
   }
   simBusy.value = true
@@ -1409,7 +1435,7 @@ function ensureSim() {
     if (replayIdx.value < 0) {
       replayIdx.value = Math.max(20, Math.floor(candles.value.length * 0.4))
     }
-    if (models.selected && !scoreSeries.value.length) {
+    if (scoreModel.value && !scoreSeries.value.length) {
       void refreshModelScore({ quiet: true })
     }
   }
@@ -1868,9 +1894,9 @@ function applyAlgoDefaults() {
     if (!LLM_OK_INTERVALS.has(chartInterval.value)) chartInterval.value = 30
     chartPane.value = "llm"
     void refreshLlmAssess({ quiet: true })
-  } else if (props.algo === "model") {
+  } else {
     if (chartPane.value === "llm") chartPane.value = "ohlc"
-    if (canRequestScore()) void refreshModelScore({ quiet: true })
+    if (isModelAlgo.value && canRequestScore()) void refreshModelScore({ quiet: true })
   }
 }
 
@@ -1903,7 +1929,7 @@ onMounted(async () => {
   } catch {
     /* empty */
   }
-  await models.load().catch(() => undefined)
+  if (!props.embedded) await models.load().catch(() => undefined)
   await applyPlatformPrefs()
   try {
     const focus = localStorage.getItem("traider_focus_ticker")
@@ -1916,7 +1942,7 @@ onMounted(async () => {
   await Promise.all([
     loadBuyable(true),
     loadUniverse(false),
-    isModelAlgo.value ? loadLabQuality() : Promise.resolve(),
+    isModelAlgo.value && !props.embedded ? loadLabQuality() : Promise.resolve(),
     isLlmAlgo.value ? refreshLlmStatus() : Promise.resolve(),
   ])
   applyAlgoDefaults()
@@ -1997,9 +2023,14 @@ watch(selected, async () => {
 })
 
 watch(
-  () => models.selected?.id ?? models.selected?.path,
+  () => scoreModel.value?.id,
   () => {
+    ++scoreReqSeq
+    scoreBusy.value = false
     scoreSeries.value = []
+    scoreRows.value = []
+    scoreError.value = ""
+    scoreNote.value = ""
     if (canRequestScore()) void refreshModelScore({ quiet: true })
   },
 )
@@ -2248,7 +2279,7 @@ onBeforeUnmount(() => {
             Свечи
           </button>
           <button
-            v-if="isModelAlgo"
+            v-if="isModelAlgo && !embedded"
             type="button"
             class="rounded border px-2 py-0.5 text-[11px] font-semibold"
             :class="
@@ -2709,6 +2740,7 @@ onBeforeUnmount(() => {
               <Button
                 size="sm"
                 variant="outline"
+                v-if="!catalogRankScore"
                 :disabled="modelAdvice.side === '—' || modelAdvice.side === 'HOLD'"
                 @click="applyModelSide"
               >

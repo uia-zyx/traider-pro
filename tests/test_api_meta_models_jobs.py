@@ -127,7 +127,27 @@ def test_jobs_reject_retired_training(client: TestClient):
         response = client.post("/api/jobs", json={
             "type": "train_sdk", "config": {"algorithm_id": algorithm, "parameters": {}},
         })
-        assert response.status_code == 410, response.text
+        if algorithm == "train_note_torch":
+            assert response.status_code == 422, response.text  # SDK route needs explicit equities.
+        else:
+            assert response.status_code == 410, response.text
+
+
+def test_jobs_accept_named_note_training_with_holdout(client: TestClient, monkeypatch):
+    from traider.api import deps
+    from traider.api.jobs import Job
+
+    def capture(kind, config):
+        return Job("test-note", kind, "queued", "2026-12-09T12:00:00+00:00", config=config)
+
+    monkeypatch.setattr(deps.get_job_manager(), "create", capture)
+    base = {"algorithm_id": "train_note_torch", "parameters": {"tickers": ["SBER", "GAZP"]}}
+    response = client.post("/api/jobs", json={"type": "train_sdk", "config": {**base, "name": "  Note · тест  "}})
+    assert response.status_code == 201, response.text
+    assert response.json()["config"]["name"] == "Note · тест"
+    assert response.json()["config"]["parameters"]["holdout_months"] == 12
+    response = client.post("/api/jobs", json={"type": "train_sdk", "config": {**base, "name": "строка\nстрока"}})
+    assert response.status_code == 422
 
 
 def test_jobs_busy_returns_409(client: TestClient, monkeypatch):

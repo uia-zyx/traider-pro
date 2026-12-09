@@ -34,7 +34,7 @@ result = pipeline.run("train_portfolio_rl", context)
 print(result.to_dict())
 ```
 
-Команда `traider-train list` показывает реестр. Для запуска используется `traider-train run <algorithm_id> --config config.json --data-dir data --checkpoint-dir checkpoints --artifact-dir logs/research/run-01`. Эквивалентная команда начинается с `python -m traider.sdk`. Для CLI и веб-задач `sdk-result.json` сохраняет `algorithm_id`, `ok` и `payload`. Архивные CLI-команды используют те же адаптеры для воспроизведения исследований. API Лаборатории запускает текущую портфельную RL-политику и установленные расширения. Задача продолжает работу при закрытии вкладки.
+Команда `traider-train list` показывает реестр. Для запуска используется `traider-train run <algorithm_id> --config config.json --data-dir data --checkpoint-dir checkpoints --artifact-dir logs/research/run-01`. Эквивалентная команда начинается с `python -m traider.sdk`. Для CLI и веб-задач `sdk-result.json` сохраняет `algorithm_id`, `ok` и `payload`. Архивные CLI-команды используют те же адаптеры для воспроизведения исследований. API Лаборатории запускает портфельный RL, исследовательский NoteTorch и установленные расширения. Задача продолжает работу при закрытии вкладки.
 
 Основной сценарий `train_portfolio_rl` доступен как штатный алгоритм в `train_sdk`. Для CLI-среды установите `traider[cross-sectional]`. В контейнере API PyTorch уже установлен. Конфигурация `configs/research/portfolio-rl-moex-2026.json` указывает 22 акции и конец данных.
 
@@ -69,7 +69,7 @@ archive_check = "my_trader_extension:create_algorithm"
 Параметры веб-задачи передаются через `POST /api/jobs`.
 
 ```json
-{"type": "train_sdk", "config": {"algorithm_id": "archive_check", "parameters": {}}}
+{"type": "train_sdk", "config": {"algorithm_id": "archive_check", "name": "Проверка архива", "parameters": {}}}
 ```
 
 Каталог доступен через `GET /api/training/algorithms`. Для задачи используются `GET /api/jobs/{id}`, `GET /api/jobs/{id}/events` и `GET /api/jobs/{id}/result`. В HTTP-ответе поля отчёта сохранены в привычном для Лаборатории плоском формате с полем `training_algorithm`.

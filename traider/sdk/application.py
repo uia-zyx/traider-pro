@@ -5,14 +5,15 @@ import os
 from importlib.metadata import entry_points
 
 from traider.sdk import TrainingPipeline
-from traider.sdk.builtins import CROSS_SECTIONAL_ID, PORTFOLIO_RL_ID, builtin_algorithms
+from traider.sdk.builtins import CROSS_SECTIONAL_ID, NOTE_TORCH_ID, PORTFOLIO_RL_ID, builtin_algorithms
 
 ENTRY_POINT_GROUP = "traider.training"
 LEGACY_JOB_IDS = frozenset({
     "train_alpha_rank", "nested_wf_rank", "train_rl_sweep", "train_note_torch",
 })
-ARCHIVED_ALGORITHM_IDS = LEGACY_JOB_IDS | {CROSS_SECTIONAL_ID}
-BUILTIN_IDS = ARCHIVED_ALGORITHM_IDS | {PORTFOLIO_RL_ID}
+ARCHIVED_ALGORITHM_IDS = (LEGACY_JOB_IDS - {NOTE_TORCH_ID}) | {CROSS_SECTIONAL_ID}
+ACTIVE_JOB_IDS = frozenset({PORTFOLIO_RL_ID, NOTE_TORCH_ID})
+BUILTIN_IDS = ARCHIVED_ALGORITHM_IDS | ACTIVE_JOB_IDS
 
 
 def enabled_plugins() -> frozenset[str]:
@@ -22,7 +23,7 @@ def enabled_plugins() -> frozenset[str]:
 
 
 def sdk_job_allowed(algorithm_id: str) -> bool:
-    return algorithm_id == PORTFOLIO_RL_ID or algorithm_id in enabled_plugins()
+    return algorithm_id in ACTIVE_JOB_IDS or algorithm_id in enabled_plugins()
 
 
 def application_pipeline(*, plugins: bool = True) -> TrainingPipeline:

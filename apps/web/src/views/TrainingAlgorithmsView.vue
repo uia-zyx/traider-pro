@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from "vue"
-import { RouterLink } from "vue-router"
+import { RouterLink, useRoute } from "vue-router"
 import { ArrowRight, Play, RefreshCw } from "lucide-vue-next"
 import JobStrip from "@/components/desk/JobStrip.vue"
 import Panel from "@/components/desk/Panel.vue"
@@ -8,17 +8,22 @@ import Stat from "@/components/desk/Stat.vue"
 import Badge from "@/components/ui/Badge.vue"
 import Button from "@/components/ui/Button.vue"
 import { request, type Job } from "@/lib/api"
-import { ARCHIVED_CROSS_SECTIONAL_ALGORITHM, PORTFOLIO_RL_ALGORITHM } from "@/lib/portfolioRl"
+import { ARCHIVED_CROSS_SECTIONAL_ALGORITHM, LAB_ALGORITHMS, labTrainingAlgorithm, NOTE_TORCH_ALGORITHM, PORTFOLIO_RL_ALGORITHM } from "@/lib/portfolioRl"
+import { TRAINING_RUN_NAME_LIMIT, trainingRunName, trainingRunNameError, trainingRunTime } from "@/lib/trainingRuns"
+import Input from "@/components/ui/Input.vue"
 import { num, pct, tone } from "@/lib/format"
 import { jobStatusLabel } from "@/lib/jobPresentation"
 import { useJobsStore } from "@/stores/jobs"
 
 type Algorithm = { id: string; title: string; builtin: boolean }
-const archivedAlgorithms = new Set([ARCHIVED_CROSS_SECTIONAL_ALGORITHM, "train_alpha", "train_alpha_rank", "nested_wf_rank", "train_note_torch", "train_rl", "train_rl_sweep"])
+const archivedAlgorithms = new Set([ARCHIVED_CROSS_SECTIONAL_ALGORITHM, "train_alpha", "train_alpha_rank", "nested_wf_rank", "train_rl", "train_rl_sweep"])
 const jobs = useJobsStore()
+const route = useRoute()
 const algorithms = shallowRef<Algorithm[]>([])
 const activeAlgorithmId = ref("")
 const config = ref("{}")
+const runName = ref("")
+const nameError = computed(() => trainingRunNameError(runName.value))
 const activeRunId = ref("")
 const loading = ref(true)
 const submitting = ref(false)
@@ -27,13 +32,16 @@ const catalogError = ref("")
 const submitError = ref("")
 const resultError = ref("")
 const report = shallowRef<Record<string, unknown> | null>(null)
-const dateFormatter = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Moscow" })
 const sdkJobTypes = ["train_sdk"] as const
-const portfolioRl = computed(() => algorithms.value.find((algorithm) => algorithm.id === PORTFOLIO_RL_ALGORITHM))
-const plugins = computed(() => algorithms.value.filter((algorithm) => !algorithm.builtin && algorithm.id !== PORTFOLIO_RL_ALGORITHM && !archivedAlgorithms.has(algorithm.id)))
+const builtinCards = computed(() => Object.entries(LAB_ALGORITHMS).filter(([, entry]) => algorithms.value.some((algorithm) => algorithm.id === entry.id)))
+const plugins = computed(() => algorithms.value.filter((algorithm) => !algorithm.builtin && algorithm.id !== PORTFOLIO_RL_ALGORITHM && algorithm.id !== NOTE_TORCH_ALGORITHM && !archivedAlgorithms.has(algorithm.id)))
 const activeAlgorithm = computed(() => plugins.value.find((plugin) => plugin.id === activeAlgorithmId.value))
 const runs = computed(() => jobs.jobs.filter((job) => job.type === "train_sdk"))
 const activeRun = computed(() => runs.value.find((job) => job.id === activeRunId.value) ?? runs.value[0])
+
+watch(() => route.query.run, (id) => {
+  activeRunId.value = typeof id === "string" ? id : ""
+}, { immediate: true })
 
 function runTitle(job: Job) {
   const id = job.config?.algorithm_id
@@ -75,7 +83,7 @@ function selectAlgorithm(id: string) {
 }
 
 async function start() {
-  if (!activeAlgorithm.value || submitting.value || jobs.running) return
+  if (!activeAlgorithm.value || submitting.value || jobs.running || nameError.value) return
   submitError.value = ""
   let parameters: unknown
   try {
@@ -90,7 +98,8 @@ async function start() {
   }
   submitting.value = true
   try {
-    const job = await jobs.start("train_sdk", { algorithm_id: activeAlgorithm.value.id, parameters })
+    const name = runName.value.trim()
+    const job = await jobs.start("train_sdk", { algorithm_id: activeAlgorithm.value.id, parameters, ...(name ? { name } : {}) })
     activeRunId.value = job.id
   } catch (issue) {
     submitError.value = issue instanceof Error ? issue.message : String(issue)
@@ -132,12 +141,16 @@ onMounted(loadCatalog)
     </header>
     <p v-if="catalogError" class="text-sm text-destructive" role="alert">{{ catalogError }}</p>
     <p v-if="loading && !algorithms.length" class="text-sm text-muted-foreground" role="status">Загружаем алгоритмы…</p>
-    <Panel v-if="portfolioRl" title="Встроенный алгоритм">
-      <p class="text-sm font-semibold">{{ portfolioRl.title }}</p>
-      <p class="mt-1 text-xs text-muted-foreground">Обучите одну портфельную RL‑модель на выбранных 15–30 акциях.</p>
-      <RouterLink to="/lab?algo=portfolio_rl&step=1" class="mt-2 inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline">
-        Открыть лабораторию <ArrowRight class="h-3.5 w-3.5" />
-      </RouterLink>
+    <Panel v-if="builtinCards.length" title="Встроенные алгоритмы">
+      <div class="grid gap-3 sm:grid-cols-2">
+        <section v-for="[slug, model] in builtinCards" :key="slug" class="rounded-md border border-border p-3">
+          <h2 class="text-sm font-semibold">{{ model.title }}</h2>
+          <p class="mt-1 text-xs text-muted-foreground">{{ model.description }}</p>
+          <RouterLink :to="{ name: 'lab', query: { algo: slug, step: '1' } }" :aria-label="`Открыть в лаборатории · ${model.title}`" class="mt-2 inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline">
+            Открыть в лаборатории <ArrowRight class="h-3.5 w-3.5" />
+          </RouterLink>
+        </section>
+      </div>
     </Panel>
     <div v-if="!loading || plugins.length || runs.length" class="grid items-start gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
       <div class="flex min-w-0 flex-col gap-3">
@@ -155,6 +168,11 @@ onMounted(loadCatalog)
             </label>
             <p v-if="activeAlgorithm" class="break-all font-mono text-xs text-muted-foreground">{{ activeAlgorithm.id }}</p>
             <label class="block text-xs text-muted-foreground">
+              Имя прогона (необязательно, до {{ TRAINING_RUN_NAME_LIMIT }} символов)
+              <Input v-model="runName" class="mt-1" data-testid="sdk-run-name" :disabled="submitting" />
+            </label>
+            <p v-if="nameError" class="text-xs text-destructive" role="alert">{{ nameError }}</p>
+            <label class="block text-xs text-muted-foreground">
               Параметры алгоритма, JSON
               <textarea
                 v-model="config" rows="6" data-testid="sdk-parameters" :disabled="submitting"
@@ -164,7 +182,7 @@ onMounted(loadCatalog)
             </label>
             <p v-if="submitError" class="text-xs text-destructive" role="alert">{{ submitError }}</p>
             <p v-if="jobs.running" class="text-xs text-muted-foreground">Запуск доступен после завершения текущей задачи.</p>
-            <Button type="submit" size="sm" data-testid="sdk-start" :disabled="submitting || Boolean(jobs.running) || !activeAlgorithm">
+            <Button type="submit" size="sm" data-testid="sdk-start" :disabled="submitting || Boolean(jobs.running) || !activeAlgorithm || !!nameError">
               <Play class="h-4 w-4" /> {{ submitting ? "Запускаем…" : "Запустить" }}
             </Button>
           </form>
@@ -182,16 +200,16 @@ onMounted(loadCatalog)
                 :class="activeRun?.id === job.id ? 'bg-primary/10' : ''" @click="activeRunId = job.id"
               >
                 <span class="min-w-0 break-words">
-                  <span class="block text-sm font-medium">{{ runTitle(job) }}</span>
-                  <span class="block text-xs text-muted-foreground">{{ dateFormatter.format(new Date(job.created_at)) }}</span>
+                  <span class="block text-sm font-medium">{{ trainingRunName(job, runTitle(job)) }}</span>
+                  <span class="block text-xs text-muted-foreground">{{ trainingRunTime(job) }}</span>
                 </span>
                 <Badge :variant="job.status === 'failed' ? 'destructive' : 'outline'">{{ jobStatusLabel[job.status] }}</Badge>
               </button>
             </li>
           </ul>
           <p v-if="activeRun?.error || resultError" class="text-xs text-destructive" role="alert">{{ activeRun?.error || resultError }}</p>
-          <RouterLink v-if="activeRun?.status === 'completed' && activeRun.config?.algorithm_id === ARCHIVED_CROSS_SECTIONAL_ALGORITHM" :to="{ name: 'lab', query: { step: '4', run: activeRun.id } }" class="text-sm text-primary hover:underline">
-            Открыть архивный отчёт
+          <RouterLink v-if="activeRun?.status === 'completed' && (labTrainingAlgorithm(activeRun) || activeRun.config?.algorithm_id === ARCHIVED_CROSS_SECTIONAL_ALGORITHM)" :to="{ name: 'lab', query: { algo: labTrainingAlgorithm(activeRun), step: '4', run: activeRun.id } }" class="text-sm text-primary hover:underline">
+            {{ activeRun.config?.algorithm_id === ARCHIVED_CROSS_SECTIONAL_ALGORITHM ? "Открыть архивный отчёт" : "Открыть отчёт в лаборатории" }}
           </RouterLink>
           <p v-if="resultLoading" class="text-xs text-muted-foreground" role="status">Загружаем результат…</p>
           <div v-if="report" class="space-y-3" data-testid="sdk-result">

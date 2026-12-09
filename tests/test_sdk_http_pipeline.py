@@ -39,7 +39,7 @@ def test_installed_sdk_plugin_catalog_job_and_result(tmp_path, monkeypatch):
 
     catalog = client.get("/api/training/algorithms").json()["algorithms"]
     assert {"id": "example_check", "title": "Example check", "builtin": False} in catalog
-    assert not any(item["id"] == "train_note_torch" for item in catalog)
+    assert any(item["id"] == "train_note_torch" and item["builtin"] for item in catalog)
     assert not any(item["id"] == "train_cross_sectional" for item in catalog)
     assert any(item["id"] == "train_portfolio_rl" and item["builtin"] for item in catalog)
     response = client.post("/api/jobs", json={"type": "train_sdk", "config": {
@@ -48,10 +48,11 @@ def test_installed_sdk_plugin_catalog_job_and_result(tmp_path, monkeypatch):
     assert response.status_code == 404
 
     response = client.post("/api/jobs", json={"type": "train_sdk", "config": {
-        "algorithm_id": "example_check", "parameters": {"count": 12},
+        "algorithm_id": "example_check", "parameters": {"count": 12}, "name": "  Мой прогон  ",
     }})
     assert response.status_code == 201
     job_id = response.json()["id"]
+    assert response.json()["config"]["name"] == "Мой прогон"
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         job = client.get(f"/api/jobs/{job_id}").json()

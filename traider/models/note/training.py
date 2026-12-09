@@ -6,6 +6,7 @@ import json
 import math
 import os
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -72,6 +73,22 @@ def _summarize_equity(equity: list[float], day_ids: np.ndarray | None = None) ->
         "n_bars": len(eq) - 1,
         "n_days": len(rets) if day_ids is not None else None,
     }
+
+
+def _session_subwindows(equity: list[float], day_ids: np.ndarray, count: int) -> list[dict]:
+    """Split consecutive realized sessions without resetting the portfolio path."""
+    starts = np.r_[0, np.flatnonzero(day_ids[1:] != day_ids[:-1]) + 1, len(day_ids)]
+    sessions = len(starts) - 1
+    if sessions < 2 * count:
+        raise ValueError(f"NoteTorch validation needs at least {2 * count} scored sessions")
+    metrics = []
+    for window in np.array_split(np.arange(sessions), count):
+        begin, end = int(starts[window[0]]), int(starts[window[-1] + 1])
+        if equity[begin] <= 0:
+            metrics.append({"ret": 0.0, "sharpe": 0.0, "max_dd": 0.0, "n_days": len(window)})
+        else:
+            metrics.append(_summarize_equity(equity[begin : end + 1], day_ids[begin:end]))
+    return metrics
 
 
 def _session_ids(times) -> np.ndarray:
@@ -150,6 +167,7 @@ def evaluate_walk(
     day_ids: np.ndarray | None = None,
     short_borrow_rate: float = 0.0,
     report_trailing_year: bool = False,
+    validation_windows: int = 0,
     equity_path: Path | None = None,
     bar_times=None,
 ) -> dict:
@@ -237,6 +255,10 @@ def evaluate_walk(
     m["final_equity"] = equity[-1]
     m["conf_thresh"] = conf_thresh
     m["sticky_every"] = sticky
+    if validation_windows:
+        if day_ids is None:
+            raise ValueError("NoteTorch validation windows require session IDs")
+        m["subwindows"] = _session_subwindows(equity, day_ids[window:], validation_windows)
     if report_trailing_year:
         from traider.eval.metrics import trailing_year_performance
 
@@ -328,6 +350,22 @@ def _score_validation(m: dict) -> tuple:
     return (eligible, ret + dd_pen + act_pen + sh - activity_penalty, sharpe, -dd)
 
 
+def _score_robust_validation(metrics: dict, benchmark: list[dict]) -> tuple:
+    windows = metrics["subwindows"]
+    if len(windows) != len(benchmark):
+        raise ValueError("NoteTorch policy and benchmark validation windows must align")
+    returns = np.asarray([window["ret"] for window in windows])
+    excess = returns - np.asarray([window["ret"] for window in benchmark])
+    sharpes = [window["sharpe"] for window in windows]
+    median_ret, median_excess = float(np.median(returns)), float(np.median(excess))
+    eligible = bool(_score_validation(metrics)[0] and median_ret > 0 and median_excess > 0)
+    stability = (
+        0.5 * float(metrics["sharpe"]) + 0.5 * float(np.median(sharpes))
+        + 0.25 * min(sharpes) + 2.0 * float(metrics["max_dd"])
+    )
+    return eligible, stability, median_excess, median_ret
+
+
 @torch.no_grad()
 def evaluate_teacher_rule(
     features: torch.Tensor,
@@ -343,6 +381,7 @@ def evaluate_teacher_rule(
     open_prices: torch.Tensor | None = None,
     day_ids: np.ndarray | None = None,
     short_borrow_rate: float = 0.0,
+    validation_windows: int = 0,
 ) -> dict:
     """Oracle teacher policy (no net) — sanity check that labels can make money."""
     labels = _momentum_labels(features, mom_idx=mom_idx, max_slots=max_slots)
@@ -371,6 +410,10 @@ def evaluate_teacher_rule(
     m["n_trades"] = int((target != positions).sum().item())
     m["active_bar_frac"] = float((target != 0).any(dim=1).float().mean().item())
     m["kind"] = "teacher_rule"
+    if validation_windows:
+        if day_ids is None:
+            raise ValueError("NoteTorch validation windows require session IDs")
+        m["subwindows"] = _session_subwindows(equity, day_ids[window:], validation_windows)
     return m
 
 
@@ -518,6 +561,7 @@ def _run_ppo_stage(
     eval_every = int(cfg.get("eval_every") or 10)
     W = int(cfg["window_size"])
     B = int(cfg["num_envs"])
+    decision_bars = int(cfg.get("ppo_decision_bars", 1))
     feats_val, prices_val, opens_val, val_days = validation
 
     best_val = None
@@ -528,7 +572,7 @@ def _run_ppo_stage(
     use_amp = device.startswith("cuda") and bool(cfg.get("amp", True))
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
     print(
-        f"[{stage_name}] PPO updates={updates} lr={lr} ent={ent0}→{ent1} amp={use_amp}",
+        f"[{stage_name}] PPO updates={updates} decision_bars={decision_bars} lr={lr} ent={ent0}→{ent1} amp={use_amp}",
         flush=True,
     )
     mkt, port = env.reset()
@@ -572,7 +616,7 @@ def _run_ppo_stage(
                 buf_act.append(actions.detach().to("cpu"))
                 buf_logp.append(logp.detach().to("cpu"))
                 buf_val.append(value_f.squeeze(-1).squeeze(-1).detach().to("cpu"))
-                (mkt2, port2), reward, done = env.step(actions)
+                (mkt2, port2), reward, done = env.step_held(actions, decision_bars)
                 buf_rew.append(reward.detach().to("cpu"))
                 buf_done.append(done.float().to("cpu"))
                 done_mask = (~done).float().view(1, B, 1).repeat(1, N, 1).reshape(1, B * N, 1)
@@ -720,6 +764,7 @@ def _run_ppo_stage(
                         open_prices=opens_val,
                         day_ids=val_days,
                         short_borrow_rate=float(cfg["short_borrow_rate"]),
+                        validation_windows=int(cfg.get("robust_validation_windows", 0)),
                     )
                 except Exception as exc:
                     if not _is_oom(exc):
@@ -851,10 +896,19 @@ def train(cfg: dict) -> dict:
     holdout_frac = float(cfg.get("holdout_frac", 0.20)) if holdout_months is None else 0.20
     val_frac = float(cfg.get("val_frac", 0.1))
     W = int(cfg["window_size"])
+    decision_bars = cfg.get("ppo_decision_bars", 1)
+    if isinstance(decision_bars, bool) or not isinstance(decision_bars, int) or decision_bars < 1:
+        raise ValueError("ppo_decision_bars must be a positive integer")
+    robust_windows = cfg.get("robust_validation_windows", 0)
+    if type(robust_windows) is not int or robust_windows not in {0, 2, 3, 4, 5, 6}:
+        raise ValueError("robust_validation_windows must be zero or an integer from two to six")
+    episode_bars = int(cfg["ep_len"])
+    if decision_bars > 1:
+        episode_bars = max(4, math.ceil(episode_bars / decision_bars)) * decision_bars
     day_ids = _session_ids(times)
     cut_v, cut_h = _split_indices(
         day_ids, holdout_frac=holdout_frac, holdout_months=holdout_months,
-        val_frac=val_frac, window=W, episode=int(cfg["ep_len"]),
+        val_frac=val_frac, window=W, episode=episode_bars,
     )
     train_bars, val_bars, holdout_bars = cut_v, cut_h - cut_v, len(times) - cut_h
     print(
@@ -894,7 +948,7 @@ def train(cfg: dict) -> dict:
         num_assets=N, mkt_features=Fdim, window_size=W
     ).to(device)
 
-    sticky = int(cfg.get("sticky_every") or 54)
+    sticky = decision_bars if decision_bars > 1 else int(cfg.get("sticky_every") or 54)
     mom_idx = int(cfg.get("mom_feat_idx") or 7)
     print("[0/4] teacher rule baseline (validation)", flush=True)
     teacher_val = evaluate_teacher_rule(
@@ -910,7 +964,14 @@ def train(cfg: dict) -> dict:
         open_prices=opens_va,
         day_ids=val_days,
         short_borrow_rate=short_borrow_rate,
+        validation_windows=robust_windows,
     )
+    rank_validation = (
+        partial(_score_robust_validation, benchmark=teacher_val["subwindows"])
+        if robust_windows else _score_validation
+    )
+    rank_stage1 = rank_validation if robust_windows else _score_edge
+    rank_stage2 = rank_validation if robust_windows else _score_safe
     print(
         f"  teacher val ret={teacher_val['ret']:.4f} sharpe={teacher_val['sharpe']:.2f} "
         f"tr={teacher_val['n_trades']}",
@@ -974,15 +1035,16 @@ def train(cfg: dict) -> dict:
             open_prices=opens_va,
             day_ids=val_days,
             short_borrow_rate=short_borrow_rate,
+            validation_windows=robust_windows,
         )
         print(
             f"  BC-val th={th} ret={vm['ret']:.4f} sharpe={vm['sharpe']:.2f} "
             f"dd={vm['max_dd']:.3f} tr={vm['n_trades']}",
             flush=True,
         )
-        if best_val is None or _score_edge(vm) > _score_edge(best_val):
+        if best_val is None or rank_stage1(vm) > rank_stage1(best_val):
             best_val, best_conf = dict(vm), th
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    shortlisted = {"behavior_cloning": (best_state, best_conf)} if robust_windows else {}
 
     stage1 = dict(cfg.get("stage1") or {})
     stage2 = dict(cfg.get("stage2") or {})
@@ -995,7 +1057,7 @@ def train(cfg: dict) -> dict:
         prices_tr,
         num_envs=int(cfg["num_envs"]),
         window_size=W,
-        ep_len=int(cfg["ep_len"]),
+        ep_len=episode_bars,
         fee_rate=fee_rate,
         slippage=slippage,
         max_slots=max_slots,
@@ -1025,7 +1087,7 @@ def train(cfg: dict) -> dict:
         fee_rate=fee_rate,
         slippage=slippage,
         sticky=best_sticky,
-        score_fn=_score_edge,
+        score_fn=rank_stage1,
         stage_name="stage1-edge",
         updates=u1,
         lr=float(stage1.get("lr", cfg.get("lr") or 2.5e-4)),
@@ -1034,7 +1096,9 @@ def train(cfg: dict) -> dict:
         init_state=best_state,
         fee_warm_frac=float(stage1.get("fee_warmup_frac", 0.35)),
     )
-    if s1_val is not None and _score_edge(s1_val) >= _score_edge(best_val):
+    if robust_windows and s1_val is not None:
+        shortlisted["ppo_stage1"] = ({k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, s1_conf)
+    if s1_val is not None and rank_stage1(s1_val) >= rank_stage1(best_val):
         best_val, best_conf = s1_val, s1_conf
         selected_checkpoint = "ppo_stage1"
     else:
@@ -1080,7 +1144,7 @@ def train(cfg: dict) -> dict:
         fee_rate=fee_rate,
         slippage=slippage,
         sticky=best_sticky,
-        score_fn=_score_safe,
+        score_fn=rank_stage2,
         stage_name="stage2-safe",
         updates=u2,
         lr=float(stage2.get("lr", 8e-5)),
@@ -1095,8 +1159,8 @@ def train(cfg: dict) -> dict:
         s1_dd = abs(float((s1_ref or {}).get("max_dd") or 0))
         s2_dd = abs(float(s2_val.get("max_dd") or 0))
         s2_ret = float(s2_val.get("ret") or 0)
-        take_s2 = _score_safe(s2_val) >= _score_safe(s1_ref)
-        if (not take_s2) and s2_ret > 0 and s2_dd + 0.02 < s1_dd:
+        take_s2 = rank_stage2(s2_val) >= rank_stage2(s1_ref)
+        if not robust_windows and not take_s2 and s2_ret > 0 and s2_dd + 0.02 < s1_dd:
             take_s2 = True
             print(
                 f"  stage2 wins on DD cut ({s1_dd:.3f}→{s2_dd:.3f}) despite score",
@@ -1106,6 +1170,10 @@ def train(cfg: dict) -> dict:
         if s2_hist and float(s2_hist[-1].get("loss") or 0) > 40:
             take_s2 = False
             print("  ! stage2 loss unstable — keeping stage1 weights", flush=True)
+        elif robust_windows:
+            shortlisted["ppo_stage2"] = (
+                {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, s2_conf,
+            )
         if take_s2:
             best_val, best_conf = s2_val, s2_conf
             selected_checkpoint = "ppo_stage2"
@@ -1119,8 +1187,7 @@ def train(cfg: dict) -> dict:
     print("[4/4] select execution settings on validation, then evaluate fixed holdout", flush=True)
     del env, feats_tr, prices_tr, opens_tr
     _cuda_cleanup()
-    conf_grid = sorted({best_conf, 0.08, 0.12, 0.18, 0.25, 0.32, 0.40})
-    sticky_grid = sorted(
+    sticky_grid = [sticky] if decision_bars > 1 else sorted(
         {
             int(best_sticky),
             36,
@@ -1132,32 +1199,40 @@ def train(cfg: dict) -> dict:
         }
     )
     alts = []
-    for st in sticky_grid:
-        for th in conf_grid:
-            vm = evaluate_walk(
-                model,
-                feats_va,
-                prices_va,
-                window=W,
-                fee_rate=fee_rate,
-                slippage=slippage,
-                max_slots=max_slots,
-                device=device,
-                conf_thresh=th,
-                sticky_every=st,
-                open_prices=opens_va,
-                day_ids=val_days,
-                short_borrow_rate=short_borrow_rate,
-            )
-            alts.append(vm)
-            print(
-                f"  VAL th={th} st={st} ret={vm['ret']:.4f} "
-                f"sharpe={vm['sharpe']:.2f} dd={vm['max_dd']:.3f} "
-                f"act={vm['active_bar_frac']:.2f} tr={vm['n_trades']}",
-                flush=True,
-            )
-        _cuda_cleanup()
-    best_val = max(alts, key=_score_validation)
+    finalists = shortlisted or {selected_checkpoint: (None, best_conf)}
+    for checkpoint, (state, threshold) in finalists.items():
+        if state is not None:
+            model.load_state_dict(state)
+        conf_grid = sorted({threshold, 0.08, 0.12, 0.18, 0.25, 0.32, 0.40})
+        for st in sticky_grid:
+            for th in conf_grid:
+                vm = evaluate_walk(
+                    model,
+                    feats_va,
+                    prices_va,
+                    window=W,
+                    fee_rate=fee_rate,
+                    slippage=slippage,
+                    max_slots=max_slots,
+                    device=device,
+                    conf_thresh=th,
+                    sticky_every=st,
+                    open_prices=opens_va,
+                    day_ids=val_days,
+                    short_borrow_rate=short_borrow_rate,
+                    validation_windows=robust_windows,
+                )
+                alts.append((checkpoint, vm))
+                print(
+                    f"  VAL {checkpoint} th={th} st={st} ret={vm['ret']:.4f} "
+                    f"sharpe={vm['sharpe']:.2f} dd={vm['max_dd']:.3f} "
+                    f"act={vm['active_bar_frac']:.2f} tr={vm['n_trades']}",
+                    flush=True,
+                )
+            _cuda_cleanup()
+    selected_checkpoint, best_val = max(alts, key=lambda item: rank_validation(item[1]))
+    if robust_windows:
+        model.load_state_dict(finalists[selected_checkpoint][0])
     best_conf = float(best_val["conf_thresh"])
     best_sticky = int(best_val["sticky_every"])
     del validation, feats_va, prices_va, opens_va
@@ -1219,6 +1294,10 @@ def train(cfg: dict) -> dict:
         "sharpe_risk_free_rate": 0.0,
         "sharpe_target": list(SHARPE_TARGET),
         "short_borrow_rate": short_borrow_rate,
+        "ppo_decision_bars": decision_bars,
+        "ppo_episode_bars": episode_bars,
+        "validation_windows": robust_windows,
+        "validation_objective": "robust_benchmark_relative" if robust_windows else "full_window",
         "eligibility": {
             "return_min_exclusive": 0.0,
             "max_drawdown_abs": MAX_VALIDATION_DRAWDOWN,
@@ -1226,7 +1305,14 @@ def train(cfg: dict) -> dict:
             "min_trades": MIN_TRADES,
         },
     }
-    validation_eligible = bool(_score_validation(best_val)[0])
+    validation_eligible = bool(rank_validation(best_val)[0])
+    if robust_windows:
+        _, stability, median_excess, median_return = rank_validation(best_val)
+        best_val["robust_validation"] = {
+            "stability_score": stability,
+            "median_excess_return": median_excess,
+            "median_return": median_return,
+        }
     holdout_eligible = bool(_score_validation(holdout)[0])
     acceptable = validation_eligible and holdout_eligible
     ckpt = art / "note_rppo.pt"

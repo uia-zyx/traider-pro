@@ -1,35 +1,43 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from "vue"
+import { RouterLink } from "vue-router"
 import EquityChart from "@/components/charts/EquityChart.vue"
 import Panel from "@/components/desk/Panel.vue"
 import Stat from "@/components/desk/Stat.vue"
 import YearTarget from "@/components/training/YearTarget.vue"
 import { request } from "@/lib/api"
-import { portfolioJobTickers, isArchivedCrossSectionalJob, isPortfolioRlJob, matchesPortfolioTickers, type PortfolioReport } from "@/lib/portfolioRl"
+import { LAB_ALGORITHMS, isArchivedCrossSectionalJob, labTrainingAlgorithm, matchesPortfolioTickers, portfolioJobTickers, type LabAlgorithm, type PortfolioReport } from "@/lib/portfolioRl"
+import { trainingRunName, trainingRunTime } from "@/lib/trainingRuns"
 import { num, pct, tone } from "@/lib/format"
 import { useJobsStore } from "@/stores/jobs"
 
-const props = defineProps<{ tickers: string[]; preferredRun?: string }>()
+const props = defineProps<{ tickers: string[]; algorithm: LabAlgorithm; preferredRun?: string }>()
 const emit = defineEmits<{ train: [] }>()
 const jobs = useJobsStore()
 const report = shallowRef<PortfolioReport | null>(null)
 const selected = ref("")
 const loading = ref(false)
 const error = ref("")
-const formatTime = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Moscow" })
+const noteSeries = shallowRef<{ time: number[]; equity: number[] } | null>(null)
+const equityError = ref(false)
 const preferredJob = computed(() => jobs.jobs.find((job) => job.id === props.preferredRun && job.status === "completed"
-  && (isPortfolioRlJob(job) || isArchivedCrossSectionalJob(job))))
+  && (labTrainingAlgorithm(job) || isArchivedCrossSectionalJob(job))))
 const archived = computed(() => isArchivedCrossSectionalJob(preferredJob.value))
+const model = computed(() => LAB_ALGORITHMS[labTrainingAlgorithm(preferredJob.value) ?? props.algorithm])
+const note = computed(() => !archived.value && model.value.id === LAB_ALGORITHMS.note_torch.id)
 const expectedTickers = computed(() => preferredJob.value ? portfolioJobTickers(preferredJob.value) : props.tickers)
-const runs = computed(() => jobs.jobs.filter((job) => isPortfolioRlJob(job) && matchesPortfolioTickers(portfolioJobTickers(job), props.tickers)))
-const completed = computed(() => runs.value.filter((job) => job.status === "completed").sort((left, right) => right.created_at.localeCompare(left.created_at)))
-const selectedId = computed(() => props.preferredRun ? preferredJob.value?.id : completed.value.find(({ id }) => id === selected.value)?.id ?? completed.value[0]?.id)
+const runs = computed(() => jobs.jobs.filter((job) => labTrainingAlgorithm(job) === props.algorithm && matchesPortfolioTickers(portfolioJobTickers(job), props.tickers)))
+const completed = computed(() => runs.value.filter((job) => job.status === "completed").sort((left, right) => (right.finished_at ?? right.created_at).localeCompare(left.finished_at ?? left.created_at)))
+const selectedJob = computed(() => props.preferredRun ? preferredJob.value : completed.value.find(({ id }) => id === selected.value) ?? completed.value[0])
+const selectedId = computed(() => selectedJob.value?.id)
+const runModelTitle = computed(() => archived.value ? "Кросс-секционная модель" : model.value.title)
 const holdout = computed(() => report.value?.holdout)
 const benchmarks = computed(() => Object.entries(report.value?.benchmarks ?? {}).filter(([, values]) => values != null))
 const benchmarkLabels: Record<string, string> = {
   momentum: "Импульс",
   momentum_matched: "Импульс с теми же правилами портфеля",
   buy_hold: "Купить и держать",
+  teacher_holdout: "Базовая стратегия импульса",
   cash: "Денежные средства",
 }
 const assetCoverage = computed(() => Object.entries(report.value?.asset_coverage ?? {}).sort(([left], [right]) => left.localeCompare(right)))
@@ -44,6 +52,7 @@ const actionLabels: Record<string, string> = {
   money_flow: "Денежный поток",
 }
 const chart = computed(() => {
+  if (noteSeries.value) return noteSeries.value
   const byTime = new Map<number, number>()
   for (const point of report.value?.equity ?? []) {
     const time = Date.parse(point.date) / 1000
@@ -57,6 +66,8 @@ watch(selectedId, async (id, _, invalidate) => {
   const controller = new AbortController()
   invalidate(() => controller.abort())
   report.value = null
+  noteSeries.value = null
+  equityError.value = false
   loading.value = Boolean(id)
   error.value = ""
   if (!id) return
@@ -68,7 +79,19 @@ watch(selectedId, async (id, _, invalidate) => {
       error.value = "Список акций в отчёте отличается от выбранного. Запустите обучение для текущего списка."
       return
     }
-    report.value = result
+    report.value = note.value ? {
+      ...result,
+      validation: result.validation ?? result.best_val,
+      benchmarks: result.teacher_holdout ? { ...result.benchmarks, teacher_holdout: result.teacher_holdout } : result.benchmarks,
+    } : result
+    if (note.value && result.holdout_equity_file && !result.equity?.length) {
+      try {
+        const series = await request<{ time: number[]; equity: number[] }>(`/api/jobs/${encodeURIComponent(id)}/holdout-equity`, { signal: controller.signal })
+        if (!controller.signal.aborted) noteSeries.value = series
+      } catch {
+        if (!controller.signal.aborted) equityError.value = true
+      }
+    }
   } catch (issue) {
     if (!controller.signal.aborted) error.value = issue instanceof Error ? issue.message : String(issue)
   } finally {
@@ -78,20 +101,24 @@ watch(selectedId, async (id, _, invalidate) => {
 </script>
 
 <template>
-  <Panel :title="archived ? 'Архив · кросс-секционная модель' : 'Портфельная RL‑модель · отложенный тест'" data-testid="portfolio-rl-report">
+  <Panel :title="archived ? 'Архив · кросс-секционная модель' : `${model.title} · отложенный тест`" :data-testid="note ? 'note-report' : 'portfolio-rl-report'">
     <template #actions>
       <select v-if="!preferredRun && completed.length > 1" v-model="selected" aria-label="Прогон модели" class="max-w-40 rounded-md border border-border bg-background px-2 py-1 text-xs">
         <option value="">Последний прогон</option>
-        <option v-for="job in completed" :key="job.id" :value="job.id">{{ formatTime.format(new Date(job.created_at)) }}</option>
+        <option v-for="job in completed" :key="job.id" :value="job.id">{{ trainingRunName(job, model.title) }} · {{ trainingRunTime(job) }}</option>
       </select>
     </template>
+    <p v-if="selectedJob" class="mb-3 break-words text-xs text-muted-foreground" data-testid="lab-report-run">
+      <strong class="text-foreground">{{ trainingRunName(selectedJob, runModelTitle) }}</strong><span v-if="trainingRunTime(selectedJob)"> · {{ trainingRunTime(selectedJob) }}</span>
+    </p>
     <p v-if="loading" class="text-sm text-muted-foreground" role="status">Загружаем отчёт…</p>
     <p v-else-if="error" class="text-sm text-destructive" role="alert">{{ error }}</p>
     <p v-else-if="preferredRun && !preferredJob" class="text-sm text-muted-foreground" role="status">Сохранённый прогон недоступен.</p>
     <div v-else-if="holdout" class="space-y-4">
       <p v-if="archived" class="text-xs text-muted-foreground">Архивная версия {{ report?.model_version ?? 1 }}</p>
-      <p v-if="preferredRun && report?.tickers?.length" class="break-words text-xs text-muted-foreground">{{ report.tickers.join(", ") }}</p>
+      <p v-if="(preferredRun || note) && report?.tickers?.length" class="break-words text-xs text-muted-foreground">{{ report.tickers.join(", ") }}</p>
       <p v-if="report?.status === 'rejected'" class="text-sm font-medium text-destructive" role="status">Проверка отклонила стратегию. Метрики оставлены для диагностики.</p>
+      <p v-else-if="note && report?.validation_eligible === false" class="text-sm font-medium text-destructive" role="status">NoteTorch не прошла проверку на валидации. Отчёт доступен для исследования.</p>
       <p v-else-if="report?.status === 'research_candidate'" class="text-sm font-medium" role="status">Кандидат для дальнейшего исследования</p>
       <ul v-if="report?.rejection_reasons?.length" class="list-inside list-disc space-y-0.5 text-xs text-muted-foreground">
         <li v-for="(reason, index) in report.rejection_reasons" :key="index">{{ reason }}</li>
@@ -111,8 +138,12 @@ watch(selectedId, async (id, _, invalidate) => {
         <p class="mb-1 text-xs text-muted-foreground">Капитал на отложенных данных</p>
         <EquityChart :equity="chart.equity" :times="chart.time" :height="215" />
       </div>
+      <p v-else-if="equityError" class="text-xs text-muted-foreground" role="status">Кривая капитала недоступна.</p>
       <p v-if="report?.protocol?.sharpe_target && report.protocol.sharpe_target_met != null" class="text-xs text-muted-foreground">
         Цель Sharpe {{ report.protocol.sharpe_target.join("–") }} · {{ report.protocol.sharpe_target_met ? "нижняя граница достигнута на тесте" : "ниже цели на тесте" }}
+      </p>
+      <p v-else-if="note && report?.evaluation_protocol?.sharpe_target" class="text-xs text-muted-foreground">
+        Цель Sharpe {{ report.evaluation_protocol.sharpe_target.join("–") }}
       </p>
       <details v-if="assetCoverage.length" class="rounded-md border border-border px-3 py-2">
         <summary class="cursor-pointer text-sm font-medium">Акции в портфеле</summary>
@@ -134,6 +165,10 @@ watch(selectedId, async (id, _, invalidate) => {
         <p v-if="holdout.action_counts" class="mt-2 text-xs text-muted-foreground">Решения политики · {{ Object.entries(holdout.action_counts).map(([name, count]) => `${actionLabels[name] ?? name} ${count}`).join(" · ") }}</p>
       </details>
       <YearTarget :metrics="holdout.trailing_year" />
+      <RouterLink
+        v-if="!archived && selectedId" :to="{ name: 'trade', query: { mode: 'manual', model: `job:${selectedId}` } }"
+        class="inline-block text-sm text-primary hover:underline" data-testid="lab-report-terminal"
+      >Выбрать в терминале · ручной режим</RouterLink>
       <details v-if="report?.validation || report?.stress_test || benchmarks.length" class="rounded-md border border-border px-3 py-2">
         <summary class="cursor-pointer text-sm font-medium">Валидация и сравнение</summary>
         <div class="mt-2 space-y-3">

@@ -1,483 +1,191 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue"
-import { useRoute } from "vue-router"
-import { Brain, Newspaper, RefreshCw } from "lucide-vue-next"
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue"
+import { RouterLink, useRoute, useRouter } from "vue-router"
 import Button from "@/components/ui/Button.vue"
 import Badge from "@/components/ui/Badge.vue"
-import Stat from "@/components/desk/Stat.vue"
-import DataTable from "@/components/desk/DataTable.vue"
 import ConfirmBar from "@/components/desk/ConfirmBar.vue"
-import EquityChart from "@/components/charts/EquityChart.vue"
-import Input from "@/components/ui/Input.vue"
-import { api } from "@/lib/api"
-import { money, num, toNum } from "@/lib/format"
-import { useModelsStore } from "@/stores/models"
-import { useRlStore } from "@/stores/rl"
-
-type TargetRow = {
-  ticker: string
-  weight: number
-  score: number
-  price?: number
-  side: "long" | "short" | "flat"
-  delta_lots?: number
-  skipped?: string
-  error?: string
-}
+import DataTable from "@/components/desk/DataTable.vue"
+import AlphaTradeOptions from "@/components/trade/AlphaTradeOptions.vue"
+import AlphaTradeSimulation from "@/components/trade/AlphaTradeSimulation.vue"
+import TradeModelPicker from "@/components/trade/TradeModelPicker.vue"
+import TradeSignalSnapshot from "@/components/trade/TradeSignalSnapshot.vue"
+import { api, type ModelCatalogEntry } from "@/lib/api"
+import { num, toNum } from "@/lib/format"
 
 const LiveTerminal = defineAsyncComponent(() => import("@/views/LiveView.vue"))
-
-type Algo = "model" | "llm"
-type Phase = "account" | "algo" | "work"
-type SignalId = "alpha" | "note_torch"
-type WorkMode = "desk" | "auto"
-type WeightMode = "topk" | "z_sigma" | "finrlx"
-
-type ModeDef = {
-  id: string
-  label: string
-  weight_mode: WeightMode
-  topk: number
-  use_meta_size: boolean
-  reb: number
-  title: string
-  summary: string
-  how: string
-}
-
-type SignalTab = {
-  id: SignalId
-  label: string
-  short: string
-  kind: "alpha" | "policy"
-  blurb: string
-  modes: ModeDef[]
-}
-
-const SIGNAL_TABS: SignalTab[] = [
-  {
-    id: "alpha",
-    label: "Своя модель",
-    short: "Своя",
-    kind: "alpha",
-    blurb: "Загруженный checkpoint",
-    modes: [
-      {
-        id: "paper",
-        label: "Топ-3",
-        title: "Топ-3 акции",
-        weight_mode: "topk",
-        topk: 3,
-        use_meta_size: false,
-        reb: 54,
-        summary: "Классический paper-отбор топ-3 по α-скору.",
-        how: "Нужен выбранный checkpoint в шапке. Берём 3 лучших по вероятности роста.",
-      },
-      {
-        id: "z",
-        label: "По силе",
-        title: "По силе сигнала",
-        weight_mode: "z_sigma",
-        topk: 4,
-        use_meta_size: true,
-        reb: 54,
-        summary: "Вес по силе α, с meta-размером.",
-        how: "Подходит для моделей с калиброванным скором 0…1.",
-      },
-      {
-        id: "finrlx",
-        label: "FinRL-X",
-        title: "FinRL-X · правила аллокации",
-        weight_mode: "finrlx",
-        topk: 3,
-        use_meta_size: true,
-        reb: 54,
-        summary: "Веса портфеля по правилам FinRL-X и сигналам alpha.",
-        how: "Выберите обученную alpha-модель. Аллокатор преобразует её оценки в веса портфеля.",
-      },
-    ],
-  },
-  {
-    id: "note_torch",
-    label: "Умная модель",
-    short: "Умная",
-    kind: "policy",
-    blurb: "Диагностика сигнала по закрытым свечам",
-    modes: [
-      {
-        id: "note",
-        label: "Стандарт",
-        title: "Умная модель",
-        weight_mode: "topk",
-        topk: 2,
-        use_meta_size: false,
-        reb: 54,
-        summary: "Показывает снимок сигнала обученной политики.",
-        how: "Для просмотра нужен checkpoint с выбранным набором бумаг.",
-      },
-    ],
-  },
-]
-
 const route = useRoute()
-const models = useModelsStore()
-const rl = useRlStore()
+const router = useRouter()
+const workMode = computed(() => route.query.mode === "auto" ? "auto" : "manual")
+const savedModelKey = "traider_catalog_model"
+const savedModel = ref("")
+try {
+  savedModel.value = window.localStorage.getItem(savedModelKey) ?? ""
+} catch {
+  // The URL remains the selection source when browser storage is unavailable.
+}
+const explicitModel = computed(() => Object.hasOwn(route.query, "model"))
+const requestedModel = computed(() => {
+  if (!explicitModel.value) return savedModel.value
+  return typeof route.query.model === "string" ? route.query.model : ""
+})
+const models = shallowRef<ModelCatalogEntry[]>([])
+const catalogLoading = ref(true)
+const catalogError = ref("")
+const selected = computed(() => models.value.find((entry) => entry.id === requestedModel.value) ?? null)
+const staleSelection = computed(() =>
+  !catalogLoading.value && !catalogError.value && Boolean(explicitModel.value || requestedModel.value) && !selected.value,
+)
+const alphaSignal = computed(() => selected.value?.kind === "alpha" && selected.value.capabilities.signal ? selected.value : null)
+const noteSignal = computed(() => selected.value?.kind === "note_torch" && selected.value.capabilities.signal ? selected.value : null)
+const autoModel = computed(() => selected.value?.capabilities.auto ? selected.value : null)
+const alphaAuto = computed(() => autoModel.value?.kind === "alpha")
 
+const account = ref<"virtual" | "real">("virtual")
 const status = shallowRef<Record<string, unknown> | null>(null)
-const portfolio = shallowRef<Record<string, unknown> | null>(null)
-const positions = shallowRef<Array<Record<string, unknown>>>([])
 const auto = shallowRef<Record<string, unknown> | null>(null)
-const mode = ref<"virtual" | "real">("virtual")
-const algo = ref<Algo | null>(null)
-const dryRun = ref(true)
-/** null = авто-плечо; иначе фиксированное ×N */
-const leverageMode = ref<"auto" | 1 | 2 | 3 | 5 | 10 | 15 | 20 | 25>("auto")
-const leverageChoices = [1, 2, 3, 5, 10, 15, 20, 25] as const
+const connected = computed(() => Boolean(status.value?.connected))
+const autoRunning = computed(() => Boolean(auto.value?.running))
+const runningModel = computed(() => {
+  const path = String(auto.value?.model_path ?? "").replaceAll("\\", "/")
+  const id = typeof auto.value?.model_id === "string" ? auto.value.model_id : null
+  return models.value.find((entry) => id ? entry.id === id : path === entry.id || path.endsWith(`/${entry.id}`))?.name
+    ?? id
+})
+const realAccount = computed(() => connected.value && status.value?.trading_mode === "real")
 const busy = ref(false)
 const error = ref("")
-const message = ref("")
 const confirm = ref<"connect" | "auto" | null>(null)
-const workTab = ref<WorkMode>("desk")
-const signalId = ref<SignalId>("alpha")
-const modeBySignal = reactive<Record<SignalId, string>>({
-  alpha: "z",
-  note_torch: "note",
-})
-/** Живые параметры выбранного режима — UI подстраивается под weight_mode. */
-const modeParams = reactive({
-  topk: 3,
-  reb: 54,
-  use_meta_size: false,
-})
-const prefsTradeTickers = shallowRef<string[] | null>(null)
-const prefsWatchTickers = shallowRef<string[] | null>(null)
-const prefsVirtualCash = ref<number | null>(null)
-const prefsLoaded = ref(false)
-const pickBusy = ref(false)
-const pickError = ref("")
-const pickTargets = shallowRef<TargetRow[]>([])
-const pickEquity = ref<number | null>(null)
-let pickTimer: number | undefined
-let picksRevision = 0
-let timer: number | undefined
-
-function isoDay(d: Date) {
-  return d.toISOString().slice(0, 10)
-}
-const _today = new Date()
-const _monthAgo = new Date(_today.getTime() - 30 * 86400_000)
-const simFrom = ref(isoDay(_monthAgo))
-const simTo = ref(isoDay(_today))
-const simBusy = ref(false)
-const simError = ref("")
-const simRunId = ref("")
-const simMetrics = shallowRef<Record<string, unknown> | null>(null)
-const simEquity = shallowRef<{ time: number[]; equity: number[] } | null>(null)
-const simTrades = shallowRef<Array<Record<string, unknown>>>([])
-const simTradesTotal = ref(0)
-
-const simTradeCols = [
-  { key: "time", label: "Время" },
-  { key: "ticker", label: "Тикер" },
-  { key: "side", label: "Сторона" },
-  { key: "qty", label: "Кол-во", align: "right" as const },
-  { key: "price", label: "Цена", align: "right" as const },
-  { key: "score", label: "Score", align: "right" as const },
-  { key: "weight", label: "Вес", align: "right" as const },
-  { key: "equity", label: "Капитал", align: "right" as const },
-]
-
-function tradeTimeLabel(value: unknown) {
-  const seconds = Number(value)
-  if (!Number.isFinite(seconds)) return "—"
-  const date = new Date(seconds * 1000)
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString()
-}
-
-const simTradeRows = computed(() =>
-  simTrades.value.map((t) => ({
-    time: tradeTimeLabel(t.time),
-    ticker: String(t.ticker || "—"),
-    side: String(t.side || "—"),
-    qty: num(toNum(t.qty), 0),
-    price: num(toNum(t.price), 2),
-    score: num(toNum(t.score), 3),
-    weight: num(toNum(t.weight), 2),
-    equity: num(toNum(t.equity), 0),
-  })),
-)
-
-const simRetLabel = computed(() => {
-  const r = toNum(simMetrics.value?.ret)
-  if (r == null) return "—"
-  return `${(r * 100).toFixed(1)}%`
-})
-
-const currentTab = computed(() => SIGNAL_TABS.find((t) => t.id === signalId.value) || SIGNAL_TABS[0])
-const currentMode = computed(() => {
-  const tab = currentTab.value
-  const mid = modeBySignal[tab.id]
-  return tab.modes.find((m) => m.id === mid) || tab.modes[0]
-})
-const isNote = computed(() => currentTab.value.kind !== "alpha")
-const connected = computed(() => Boolean(status.value?.connected))
-const effMode = computed(() => String(status.value?.trading_mode || mode.value))
-const autoRunning = computed(() => Boolean(auto.value?.running))
-const equity = computed(() =>
-  toNum(portfolio.value?.equity_rub ?? portfolio.value?.equity ?? status.value?.equity),
-)
-const cash = computed(() =>
-  toNum(portfolio.value?.cash_free_rub ?? portfolio.value?.cash ?? status.value?.cash),
-)
-const model = computed(() => models.selected)
-
-const phase = computed<Phase>(() => {
-  if (!connected.value) return "account"
-  if (!algo.value) return "algo"
-  return "work"
-})
-
+const news = ref(false)
+const prefs = shallowRef<Awaited<ReturnType<typeof api.platformPrefs>> | null>(null)
+const dryRun = ref(true)
+const allocation = ref<"topk" | "z_sigma" | "finrlx">("z_sigma")
+const topk = ref(4)
+const rebalance = ref(54)
+const meta = ref(true)
+const leverage = ref<"auto" | number>("auto")
+const canSendOrders = computed(() => !realAccount.value || Boolean(autoModel.value?.capabilities.real_auto))
 const tradeTickers = computed(() => {
-  if (prefsTradeTickers.value !== null) return prefsTradeTickers.value
-  const t = model.value?.tickers
-  if (Array.isArray(t) && t.length >= 1) return t.map((x) => String(x).toUpperCase())
-  return rl.settings.tickers.length ? rl.settings.tickers : ["SBER", "GAZP", "LKOH", "GMKN", "ROSN", "NVTK", "MTSS", "MAGN", "ALRS", "MOEX"]
+  const saved = prefs.value?.trade_tickers
+  return Array.isArray(saved) ? saved : selected.value?.tickers ?? []
 })
-const canUseTradeTickers = computed(() => tradeTickers.value.length >= 2)
-const tradeTickersError = "Выберите и сохраните не менее двух торговых бумаг в разделе «Вселенная»."
-
-function syncModeParamsFromPreset(m: ModeDef) {
-  modeParams.topk = m.topk
-  modeParams.reb = m.reb
-  modeParams.use_meta_size = m.use_meta_size
-}
-
-const modeIsTopk = computed(() => currentMode.value.weight_mode === "topk")
-const modeIsZ = computed(() => currentMode.value.weight_mode === "z_sigma")
-const modeIsFinRlx = computed(() => currentMode.value.weight_mode === "finrlx")
-
-const longPicks = computed(() =>
-  pickTargets.value
-    .filter((r) => r.side === "long")
-    .sort((a, b) => b.weight - a.weight || b.score - a.score),
-)
-const shortPicks = computed(() =>
-  pickTargets.value
-    .filter((r) => r.side === "short")
-    .sort((a, b) => a.weight - b.weight || a.score - b.score),
-)
-const weightedPicks = computed(() =>
-  pickTargets.value
-    .filter((r) => Math.abs(r.weight) > 1e-6)
-    .sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight)),
-)
-const maxAbsWeight = computed(() =>
-  Math.max(1e-9, ...weightedPicks.value.map((r) => Math.abs(r.weight))),
+const hasTradeTickers = computed(() => tradeTickers.value.length >= 2)
+const canStart = computed(() =>
+  connected.value && Boolean(autoModel.value) && hasTradeTickers.value && (dryRun.value || canSendOrders.value),
 )
 
-function fmtPct(v: number) {
-  return `${(v * 100).toFixed(1)}%`
-}
-function fmtScore(v: number) {
-  return `${(v * 100).toFixed(1)}%`
-}
-
-const cols = [
+let disposed = false
+let refreshBusy = false
+let refreshRevision = 0
+let poll: number | undefined
+const previewBusy = ref(false)
+const previewError = ref("")
+const previewReady = ref(false)
+const previewRows = shallowRef<Array<Record<string, unknown>>>([])
+let previewRevision = 0
+const previewColumns = [
   { key: "ticker", label: "Тикер" },
-  { key: "qty", label: "Кол-во", align: "right" as const },
-  { key: "avg", label: "Средняя", align: "right" as const },
-  { key: "pnl", label: "P&L", align: "right" as const },
+  { key: "side", label: "Позиция" },
+  { key: "weight", label: "Целевой вес", align: "right" as const },
+  { key: "lots", label: "Изменение, лоты", align: "right" as const },
 ]
-const rows = computed(() =>
-  positions.value.map((p) => ({
-    ticker: String(p.ticker || p.symbol || "—"),
-    qty: num(toNum(p.quantity ?? p.qty ?? p.shares), 0),
-    avg: num(toNum(p.avg_price ?? p.average_price ?? p.price), 2),
-    pnl: num(toNum(p.unrealized_pl ?? p.pnl), 0),
-  })),
-)
-
-function proposeBody() {
-  const m = currentMode.value
-  const autoLev = leverageMode.value === "auto"
+const formattedPreview = computed(() => previewRows.value.map((row) => {
+  const weight = toNum(row.weight) ?? 0
   return {
-    model: isNote.value ? undefined : model.value ? String(model.value.path || model.value.id) : undefined,
-    tickers: tradeTickers.value,
-    signal: signalId.value,
-    weight_mode: m.weight_mode,
-    topk: Math.max(1, Math.min(15, Number(modeParams.topk) || m.topk)),
-    use_meta_size: Boolean(modeParams.use_meta_size),
-    rebalance_every: Math.max(1, Math.min(200, Number(modeParams.reb) || m.reb)),
-    auto_leverage: autoLev,
-    leverage: autoLev ? undefined : Number(leverageMode.value),
+    ticker: String(row.ticker || "—"),
+    side: weight > 0 ? "Лонг" : weight < 0 ? "Шорт" : "Вне позиции",
+    weight: `${(weight * 100).toFixed(1)}%`,
+    lots: num(toNum(row.delta_lots), 0),
   }
-}
+}))
 
-const autoLevLabel = computed(() => {
-  const info = auto.value?.leverage_info as Record<string, unknown> | undefined
-  const proposal = auto.value?.proposal as Record<string, unknown> | undefined
-  const eng = proposal?.engine as Record<string, unknown> | undefined
-  const L = toNum(info?.leverage) ?? toNum(eng?.leverage)
-  if (leverageMode.value === "auto") return L != null ? `Авто ×${L}` : "Авто"
-  return `×${leverageMode.value}`
-})
+const autoSettings = computed(() => ({
+  model_id: autoModel.value?.id,
+  tickers: tradeTickers.value,
+  ...(alphaAuto.value ? {
+    signal: "alpha",
+    weight_mode: allocation.value,
+    topk: Math.round(Math.max(1, Math.min(15, Number(topk.value) || 4))),
+    use_meta_size: meta.value,
+    rebalance_every: Math.round(Math.max(1, Math.min(200, Number(rebalance.value) || 54))),
+    auto_leverage: leverage.value === "auto",
+    leverage: leverage.value === "auto" ? undefined : leverage.value,
+  } : {}),
+}))
 
-async function loadPlatformPrefs(opts?: { applySignal?: boolean }) {
+async function loadCatalog() {
+  catalogLoading.value = true
+  catalogError.value = ""
+  models.value = []
   try {
-    const p = await api.platformPrefs()
-    if (Array.isArray(p.trade_tickers)) {
-      prefsTradeTickers.value = p.trade_tickers.map((x) => String(x).toUpperCase())
-    }
-    if (Array.isArray(p.watch_tickers)) {
-      prefsWatchTickers.value = p.watch_tickers.map((x) => String(x).toUpperCase())
-    }
-    if (Number.isFinite(p.virtual_cash) && p.virtual_cash > 0) prefsVirtualCash.value = p.virtual_cash
-    prefsLoaded.value = true
-    // Сигнал только при старте: иначе prefs/default «Факторы» сбрасывает клик «Нейросеть»
-    if (
-      opts?.applySignal &&
-      p.default_signal &&
-      SIGNAL_TABS.some((t) => t.id === p.default_signal)
-    ) {
-      signalId.value = p.default_signal as SignalId
-    }
-  } catch {
-    /* defaults */
-  }
-}
-
-async function refreshPicks() {
-  if (algo.value !== "model" || phase.value !== "work") return
-  const revision = ++picksRevision
-  const selection = tradeTickers.value
-  const signal = signalId.value
-  const current = () => revision === picksRevision && selection === tradeTickers.value && signal === signalId.value
-  if (!canUseTradeTickers.value) {
-    pickError.value = tradeTickersError
-    pickTargets.value = []
-    pickEquity.value = null
-    return
-  }
-  if (!isNote.value && !model.value) {
-    pickError.value = "Для «Своя» выберите checkpoint в шапке"
-    pickTargets.value = []
-    return
-  }
-  pickBusy.value = true
-  pickError.value = ""
-  try {
-    if (isNote.value) {
-      const snap = await api.autoLiveScore({ tickers: selection, signal })
-      if (!current()) return
-      const rows = Array.isArray(snap.rows) ? snap.rows as Array<Record<string, unknown>> : []
-      pickTargets.value = rows.map((row) => ({
-        ticker: String(row.ticker ?? ""),
-        score: Number(row.score ?? 0),
-        weight: 0,
-        side: row.score === 1 ? "long" : row.score === -1 ? "short" : "flat",
-        price: toNum(row.close) ?? undefined,
-      }))
-      pickEquity.value = null
-      return
-    }
-    const res = await api.autoLivePropose(proposeBody())
-    if (!current()) return
-    const targets = Array.isArray(res.targets) ? res.targets : []
-    pickTargets.value = targets.map((raw) => {
-      const r = raw as Record<string, unknown>
-      const w = Number(r.weight ?? 0)
-      const score = Number(r.score ?? 0)
-      let side: TargetRow["side"] = "flat"
-      if (w > 1e-6) side = "long"
-      else if (w < -1e-6) side = "short"
-      return {
-        ticker: String(r.ticker || "").toUpperCase(),
-        weight: w,
-        score,
-        price: r.price != null ? Number(r.price) : undefined,
-        side,
-        delta_lots: r.delta_lots != null ? Number(r.delta_lots) : undefined,
-        skipped: r.skipped != null ? String(r.skipped) : undefined,
-        error: r.error != null ? String(r.error) : undefined,
-      }
-    })
-    pickEquity.value = toNum(res.equity) ?? null
+    const entries = await api.listModelCatalog()
+    if (!disposed) models.value = entries
   } catch (e) {
-    if (current()) {
-      pickError.value = e instanceof Error ? e.message : String(e)
-      pickTargets.value = []
+    if (!disposed) catalogError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (!disposed) catalogLoading.value = false
+  }
+}
+
+async function loadPrefs() {
+  try {
+    const state = await api.platformPrefs()
+    if (!disposed) prefs.value = state
+  } catch {
+    // When preferences are unavailable, use the model's training universe.
+  }
+}
+
+async function refresh(force = false) {
+  if (disposed || (refreshBusy && !force)) return
+  const revision = ++refreshRevision
+  refreshBusy = true
+  try {
+    const results = await Promise.allSettled([api.liveStatus(), api.autoLiveStatus()])
+    if (disposed || refreshRevision !== revision) return
+    if (results[0].status === "fulfilled") {
+      status.value = results[0].value
+      if (status.value.trading_mode === "real" || status.value.trading_mode === "virtual") {
+        account.value = status.value.trading_mode
+      }
+    } else {
+      status.value = null
+    }
+    if (results[1].status === "fulfilled") auto.value = results[1].value
+    if (autoRunning.value && typeof auto.value?.auto_dry_run === "boolean") {
+      dryRun.value = auto.value.auto_dry_run
     }
   } finally {
-    if (revision === picksRevision) pickBusy.value = false
+    if (refreshRevision === revision) refreshBusy = false
   }
 }
 
-function scheduleRefreshPicks() {
-  if (pickTimer != null) window.clearTimeout(pickTimer)
-  pickTimer = window.setTimeout(() => void refreshPicks(), 450)
+function chooseMode(mode: "manual" | "auto") {
+  void router.replace({ query: { ...route.query, mode } })
 }
 
-function openTickerInTerminal(ticker: string) {
-  const t = ticker.toUpperCase()
+function rememberModel(id: string) {
+  savedModel.value = id
   try {
-    localStorage.setItem("traider_focus_ticker", t)
+    if (id) window.localStorage.setItem(savedModelKey, id)
+    else window.localStorage.removeItem(savedModelKey)
   } catch {
-    /* ignore */
-  }
-  window.dispatchEvent(new CustomEvent("traider-focus-ticker", { detail: t }))
-  workTab.value = "desk"
-  message.value = `Терминал · ${t}`
-}
-
-async function refresh() {
-  try {
-    status.value = await api.liveStatus()
-    if (status.value.trading_mode === "virtual" || status.value.trading_mode === "real") {
-      mode.value = status.value.trading_mode as "virtual" | "real"
-    }
-    if (status.value.connected) {
-      const [p, pos] = await Promise.all([
-        api.livePortfolio().catch(() => null),
-        api.livePositions().catch(() => []),
-      ])
-      portfolio.value = p
-      const fromPortfolio =
-        p && Array.isArray(p.positions) ? (p.positions as Array<Record<string, unknown>>) : null
-      positions.value = fromPortfolio ?? (Array.isArray(pos) ? (pos as Array<Record<string, unknown>>) : [])
-    } else {
-      portfolio.value = null
-      positions.value = []
-      algo.value = null
-      workTab.value = "desk"
-    }
-  } catch {
-    status.value = null
-  }
-  try {
-    auto.value = await api.autoLiveStatus()
-    if (typeof auto.value.auto_dry_run === "boolean" && auto.value.running) {
-      dryRun.value = Boolean(auto.value.auto_dry_run)
-    }
-    // Не перетирать выбранную вкладку (Нейросеть→Факторы), пока авто не запущено
-    if (
-      auto.value.running && workTab.value === "auto" &&
-      typeof auto.value.signal === "string" &&
-      SIGNAL_TABS.some((t) => t.id === auto.value?.signal)
-    ) {
-      signalId.value = auto.value.signal as SignalId
-    }
-  } catch {
-    auto.value = null
+    // The current selection persists for this view without storage.
   }
 }
 
-async function guard(fn: () => Promise<void>) {
-  error.value = ""
-  message.value = ""
+function chooseModel(id: string) {
+  if (autoRunning.value || busy.value) return
+  rememberModel(id)
+  void router.replace({ query: { ...route.query, model: id || undefined } })
+}
+
+async function action(run: () => Promise<unknown>) {
+  if (busy.value) return
   busy.value = true
+  error.value = ""
   try {
-    await fn()
-    await refresh()
+    await run()
+    await refresh(true)
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -485,741 +193,244 @@ async function guard(fn: () => Promise<void>) {
   }
 }
 
-function connect() {
-  if (mode.value === "real" && confirm.value !== "connect") {
+function connect(confirmed = false) {
+  if (account.value === "real" && !confirmed) {
     confirm.value = "connect"
     return
   }
-  confirm.value = null
-  void guard(async () => {
-    if (!prefsLoaded.value) await loadPlatformPrefs({ applySignal: false })
-    await api.liveConnect({
-      trading_mode: mode.value,
-      watch_tickers: prefsWatchTickers.value ?? undefined,
-      virtual_cash: mode.value === "virtual" ? prefsVirtualCash.value ?? undefined : undefined,
+  const mode = account.value
+  void action(async () => {
+    status.value = await api.liveConnect({
+      trading_mode: mode,
+      watch_tickers: prefs.value?.watch_tickers,
+      virtual_cash: mode === "virtual" ? prefs.value?.virtual_cash : undefined,
     })
   })
 }
 
 function disconnect() {
-  void guard(async () => {
-    if (autoRunning.value) await api.autoLiveStop().catch(() => undefined)
+  void action(async () => {
+    if (autoRunning.value) await api.autoLiveStop()
     await api.liveDisconnect()
+    status.value = null
+    auto.value = null
   })
 }
 
-function pickAlgo(next: Algo) {
-  algo.value = next
-  workTab.value = "desk"
-  message.value =
-    next === "model"
-      ? `${currentTab.value.label} · ${currentMode.value.label}`
-      : "Новости и оценка BUY/HOLD/SELL"
-}
-
-function pickSignal(id: SignalId) {
-  signalId.value = id
-  const tab = SIGNAL_TABS.find((t) => t.id === id)
-  const modeId = modeBySignal[id]
-  const mode = tab?.modes.find((m) => m.id === modeId) || tab?.modes[0]
-  if (mode) syncModeParamsFromPreset(mode)
-  message.value = `${tab?.label || id} · ${mode?.title || modeId}`
-  if (id === "alpha") void api.savePlatformPrefs({ default_signal: id }).catch(() => undefined)
-  scheduleRefreshPicks()
-}
-
-function pickSignalMode(modeId: string) {
-  modeBySignal[signalId.value] = modeId
-  const mode = currentTab.value.modes.find((m) => m.id === modeId)
-  if (mode) syncModeParamsFromPreset(mode)
-  message.value = `${currentTab.value.label} · ${mode?.title || modeId}`
-  scheduleRefreshPicks()
-}
-
-function toggleAuto() {
-  if (!autoRunning.value && (isNote.value || !canUseTradeTickers.value)) {
-    error.value = isNote.value ? "Для NoteTorch доступен снимок сигнала." : tradeTickersError
+function changeAuto(confirmed = false) {
+  if (autoRunning.value) {
+    void action(async () => { auto.value = await api.autoLiveStop() })
     return
   }
-  if (!autoRunning.value && !dryRun.value && confirm.value !== "auto") {
+  if (!canStart.value) return
+  if (!dryRun.value && !confirmed) {
     confirm.value = "auto"
     return
   }
-  confirm.value = null
-  void guard(async () => {
-    if (autoRunning.value) {
-      await api.autoLiveStop()
-      message.value = "Авто остановлен"
-      return
-    }
-    if (!isNote.value && !model.value) throw new Error("Выберите alpha-модель")
-    const body = proposeBody()
-    await api.autoLiveStart({
-      model: body.model,
-      tickers: tradeTickers.value,
+  void action(async () => {
+    auto.value = await api.autoLiveStart({
+      ...autoSettings.value,
       dry_run: dryRun.value,
-      allow_real: !dryRun.value && effMode.value === "real",
-      signal: signalId.value,
-      auto_leverage: body.auto_leverage,
-      leverage: body.leverage,
-      weight_mode: body.weight_mode,
-      topk: body.topk,
-      use_meta_size: body.use_meta_size,
-      rebalance_every: body.rebalance_every,
+      allow_real: !dryRun.value && realAccount.value && canSendOrders.value,
     })
-    message.value = dryRun.value
-      ? `Авто: ${currentTab.value.label} · ${currentMode.value.label} · ${autoLevLabel.value} (без заявок)`
-      : `Авто: ${currentTab.value.label} · ${currentMode.value.label} · ${autoLevLabel.value}`
   })
 }
 
-async function runAutoSim() {
-  simError.value = ""
-  if (isNote.value || !canUseTradeTickers.value) {
-    simError.value = isNote.value ? "Историческая симуляция терминала доступна для Alpha." : tradeTickersError
-    return
-  }
-  if (!isNote.value && !model.value) {
-    simError.value = "Для «Своя» выберите checkpoint в шапке"
-    return
-  }
-  if (!simFrom.value || !simTo.value) {
-    simError.value = "Укажите даты"
-    return
-  }
-  if (simFrom.value > simTo.value) {
-    simError.value = "Дата «с» должна быть ≤ «по»"
-    return
-  }
-  simBusy.value = true
+function confirmAction() {
+  const current = confirm.value
+  confirm.value = null
+  if (current === "connect") connect(true)
+  if (current === "auto") changeAuto(true)
+}
+
+async function preview() {
+  if (!connected.value || !autoModel.value || !hasTradeTickers.value || previewBusy.value) return
+  const revision = ++previewRevision
+  previewBusy.value = true
+  previewError.value = ""
+  previewRows.value = []
+  previewReady.value = false
   try {
-    const body = proposeBody()
-    const res = await api.autoLiveSimulate({
-      date_from: simFrom.value,
-      date_to: simTo.value,
-      model: body.model,
-      tickers: tradeTickers.value,
-      signal: signalId.value,
-      cash: equity.value ?? 1_000_000,
-      weight_mode: body.weight_mode,
-      topk: body.topk,
-      use_meta_size: body.use_meta_size,
-      rebalance_every: body.rebalance_every,
-      auto_leverage: body.auto_leverage,
-      leverage: body.leverage,
-    })
-    simRunId.value = res.run_id
-    simMetrics.value = (res.metrics as Record<string, unknown>) || null
-    if (res.equity?.time?.length) {
-      simEquity.value = { time: res.equity.time, equity: res.equity.equity }
-    } else if (res.run_id) {
-      const eq = await api.simEquity(res.run_id).catch(() => null)
-      simEquity.value = eq ? { time: eq.time, equity: eq.equity } : null
-    } else {
-      simEquity.value = null
+    const result = await api.autoLivePropose(autoSettings.value)
+    if (!disposed && revision === previewRevision) {
+      previewRows.value = result.targets ?? []
+      previewReady.value = true
     }
-    if (Array.isArray(res.trades) && res.trades.length) {
-      simTrades.value = res.trades
-      simTradesTotal.value = Number(res.trades_total ?? res.trades.length)
-    } else if (res.run_id) {
-      const tr = await api.simTrades(res.run_id, 400).catch(() => null)
-      simTrades.value = tr?.trades || []
-      simTradesTotal.value = Number(tr?.total ?? 0)
-    } else {
-      simTrades.value = []
-      simTradesTotal.value = 0
-    }
-    message.value =
-      `Симуляция ${currentTab.value.short} · ${simFrom.value}…${simTo.value}` +
-      ` · ${simTradesTotal.value} сделок · ret ${simRetLabel.value}`
   } catch (e) {
-    simError.value = e instanceof Error ? e.message : String(e)
-    simMetrics.value = null
-    simEquity.value = null
-    simTrades.value = []
+    if (!disposed && revision === previewRevision) previewError.value = e instanceof Error ? e.message : String(e)
   } finally {
-    simBusy.value = false
+    if (revision === previewRevision) previewBusy.value = false
   }
 }
 
-function onConfirm() {
-  if (confirm.value === "connect") connect()
-  else if (confirm.value === "auto") toggleAuto()
-}
-
-watch(algo, (a) => {
-  if (a !== "model" && workTab.value === "auto") workTab.value = "desk"
+watch([explicitModel, selected], ([isExplicit, entry]) => {
+  if (isExplicit && entry) rememberModel(entry.id)
 })
 
-watch(signalId, (id) => {
-  if (id === "note_torch") workTab.value = "desk"
-  try {
-    localStorage.setItem("traider_trade_signal", id)
-    localStorage.setItem("traider_trade_signal_modes", JSON.stringify(modeBySignal))
-  } catch {
-    /* ignore */
-  }
+watch(autoSettings, () => {
+  ++previewRevision
+  previewBusy.value = false
+  previewError.value = ""
+  previewReady.value = false
+  previewRows.value = []
+})
+watch([requestedModel, workMode], () => {
+  confirm.value = null
+  if (!autoRunning.value) dryRun.value = true
+})
+watch(canSendOrders, (allowed) => {
+  if (!allowed && !autoRunning.value) dryRun.value = true
+})
+watch(allocation, (value) => {
+  topk.value = value === "z_sigma" ? 4 : 3
+  meta.value = value !== "topk"
 })
 
-watch(tradeTickers, () => {
-  pickTargets.value = []
-  if (canUseTradeTickers.value) scheduleRefreshPicks()
-  else {
-    void refreshPicks()
-    pickBusy.value = false
-  }
-})
-
-watch(
-  modeBySignal,
-  () => {
-    try {
-      localStorage.setItem("traider_trade_signal_modes", JSON.stringify(modeBySignal))
-    } catch {
-      /* ignore */
-    }
-  },
-  { deep: true },
-)
-
-function onPrefsUpdated() {
-  void loadPlatformPrefs({ applySignal: false })
+function prefsUpdated() {
+  void loadPrefs()
 }
 
-function applyTradeHandoff() {
-  const intent = route.query.mode
-  if (intent !== "manual" && intent !== "auto") return
-  algo.value = "model"
-  signalId.value = "alpha"
-  workTab.value = intent === "auto" ? "auto" : "desk"
-  const id = route.query.model
-  if (typeof id === "string" && id) {
-    if (models.alphaModels.some((item) => item.id === id)) models.pick(id)
-    else message.value = "Модель из прогона недоступна. Выберите сохранённую модель."
-  }
-}
-
-watch(() => [route.query.mode, route.query.model], applyTradeHandoff)
-
-onMounted(async () => {
-  await Promise.all([rl.init(), models.load("alpha"), loadPlatformPrefs({ applySignal: false })])
-  // RL zip нельзя скорить как α — если в localStorage остался rl-id, сброс на первый α
-  if (models.selected?.kind === "rl" || (models.selectedId && !models.alphaModels.some((m) => m.id === models.selectedId))) {
-    const first = models.alphaModels[0]
-    if (first) models.pick(first.id)
-  }
-  try {
-    // Приоритет: localStorage пользователя → default prefs
-    const saved = localStorage.getItem("traider_trade_signal")
-    if (saved && SIGNAL_TABS.some((t) => t.id === saved)) {
-      signalId.value = saved as SignalId
-    } else {
-      await loadPlatformPrefs({ applySignal: true })
-    }
-    const modesRaw = localStorage.getItem("traider_trade_signal_modes")
-    if (modesRaw) {
-      const parsed = JSON.parse(modesRaw) as Record<string, string>
-      for (const t of SIGNAL_TABS) {
-        if (parsed[t.id] && t.modes.some((m) => m.id === parsed[t.id])) {
-          modeBySignal[t.id] = parsed[t.id]
-        }
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  applyTradeHandoff()
-  syncModeParamsFromPreset(currentMode.value)
-  await refresh()
-  if (phase.value === "work" && algo.value === "model") scheduleRefreshPicks()
-  timer = window.setInterval(() => void refresh(), 4000)
-  window.addEventListener("traider-prefs-updated", onPrefsUpdated)
+onMounted(() => {
+  void Promise.all([loadCatalog(), loadPrefs(), refresh()])
+  poll = window.setInterval(() => void refresh(), 4000)
+  window.addEventListener("traider-prefs-updated", prefsUpdated)
 })
 onBeforeUnmount(() => {
-  if (timer) window.clearInterval(timer)
-  if (pickTimer != null) window.clearTimeout(pickTimer)
-  window.removeEventListener("traider-prefs-updated", onPrefsUpdated)
+  disposed = true
+  if (poll != null) window.clearInterval(poll)
+  window.removeEventListener("traider-prefs-updated", prefsUpdated)
 })
-
-watch(
-  () => [modeParams.topk, modeParams.reb, modeParams.use_meta_size, signalId.value, currentMode.value.id] as const,
-  () => {
-    if (phase.value === "work" && algo.value === "model") scheduleRefreshPicks()
-  },
-)
-
-watch(
-  () => [phase.value, algo.value] as const,
-  ([p, a]) => {
-    if (p === "work" && a === "model") scheduleRefreshPicks()
-  },
-)
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-1 flex-col gap-2" data-testid="trade-view">
-    <div class="flex shrink-0 flex-wrap items-center gap-2">
-      <div class="min-w-0 flex-1">
-        <h1 class="text-lg font-semibold tracking-tight">Торговля</h1>
-        <p class="text-xs text-muted-foreground">
-          <template v-if="phase === 'account'">1 · Счёт — виртуальный или БКС</template>
-          <template v-else-if="phase === 'algo'">
-            2 · Алгоритм · {{ effMode === 'real' ? 'реальный БКС' : 'виртуальный' }}
-          </template>
-          <template v-else>
-            {{ effMode === 'real' ? 'Реальный БКС' : 'Виртуальный счёт' }}
-            ·
-            {{
-              algo === 'model'
-                ? `${currentTab.label} · ${currentMode.label}`
-                : 'Новости (LLM)'
-            }}
-          </template>
-        </p>
-      </div>
-
-      <label
-        v-if="algo === 'model' && !isNote"
-        class="flex min-w-[14rem] max-w-md flex-1 flex-col text-[10px] uppercase text-muted-foreground"
-      >
-        Своя модель
-        <select
-          class="mt-1 flex h-9 w-full rounded-md border border-input bg-muted/30 px-2 text-sm normal-case tracking-normal text-foreground"
-          data-testid="trade-model-select"
-          :value="model?.id || ''"
-          @change="models.pick(($event.target as HTMLSelectElement).value)"
-        >
-          <option disabled value="">Нет α-checkpoint</option>
-          <option v-for="m in models.alphaModels" :key="m.id" :value="m.id">
-            α · {{ m.name }}
-            <template v-if="m.tickers?.length"> · {{ m.tickers.length }} тик.</template>
-          </option>
-        </select>
-      </label>
-
-      <Badge v-if="autoRunning" variant="success" class="normal-case tracking-normal">
-        авто · цикл {{ auto?.cycle ?? 0 }}
-      </Badge>
-
-      <template v-if="phase === 'work'">
-        <div
-          v-if="algo === 'model' && !isNote"
-          class="grid grid-cols-2 gap-1 rounded-md border border-border p-1"
-        >
-          <button
-            v-for="t in ([['desk', 'Терминал'], ['auto', 'Авто']] as const)"
-            :key="t[0]"
-            type="button"
-            class="h-9 rounded px-3 text-sm font-medium transition-colors"
-            :data-testid="`trade-tab-${t[0] === 'desk' ? 'manual' : 'auto'}`"
-            :class="workTab === t[0] ? 'bg-primary/15 text-primary' : 'text-muted-foreground'"
-            @click="workTab = t[0]"
-          >
-            {{ t[1] }}
-          </button>
-        </div>
-        <Button size="sm" variant="outline" :disabled="busy" @click="disconnect">Отключить</Button>
-      </template>
-    </div>
-
-    <!-- Phase 1: account -->
-    <div
-      v-if="phase === 'account'"
-      class="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center gap-4 py-6"
-      data-testid="trade-phase-account"
-    >
+  <main class="flex min-h-0 flex-1 flex-col gap-3" data-testid="trade-view">
+    <header class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <p class="text-sm font-medium">Подключение счёта</p>
-        <p class="mt-1 text-xs text-muted-foreground">
-          {{ route.query.mode === "auto" ? "Подключите счёт для автоторговли. Заявки по умолчанию отключены." : "Выберите счёт для работы в терминале." }}
-        </p>
+        <h1 class="text-lg font-semibold">Торговля</h1>
+        <p class="text-xs text-muted-foreground">{{ connected ? (realAccount ? 'Реальный счёт БКС' : 'Виртуальный счёт') : 'Счёт отключён' }}</p>
       </div>
-      <div class="grid grid-cols-2 gap-2">
-        <button
-          v-for="m in (['virtual', 'real'] as const)"
-          :key="m"
-          type="button"
-          class="rounded-lg border px-3 py-4 text-left transition-colors"
-          :class="mode === m ? 'border-primary bg-primary/10' : 'border-border hover:bg-muted/40'"
-          :data-testid="`trade-mode-${m}`"
-          @click="mode = m"
-        >
-          <p class="text-sm font-semibold">{{ m === 'virtual' ? 'Виртуальный' : 'Реальный БКС' }}</p>
-          <p class="mt-1 text-[11px] text-muted-foreground">
-            {{ m === 'virtual' ? 'Бумажная торговля без токена' : 'Боевые заявки через BCS' }}
-          </p>
-        </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <Badge v-if="autoRunning" variant="success">{{ runningModel ? `Авто · ${runningModel}` : 'Авто запущено' }}</Badge>
+        <Button v-if="connected" size="sm" variant="outline" :disabled="busy" @click="disconnect">Отключить</Button>
       </div>
-      <Button class="h-11 w-full" :disabled="busy" data-testid="trade-connect" @click="connect">
-        Подключить · {{ mode === 'virtual' ? 'виртуальный' : 'БКС' }}
-      </Button>
+    </header>
+
+    <nav class="flex gap-1 rounded-lg border border-border p-1 sm:w-fit" aria-label="Режим торговли">
+      <Button
+        v-for="tab in ([['manual', 'Терминал'], ['auto', 'Авто']] as const)"
+        :key="tab[0]"
+        :variant="workMode === tab[0] ? 'secondary' : 'ghost'"
+        :aria-current="workMode === tab[0] ? 'page' : undefined"
+        :data-testid="`trade-tab-${tab[0]}`"
+        class="flex-1 sm:min-w-24"
+        @click="chooseMode(tab[0])"
+      >{{ tab[1] }}</Button>
+    </nav>
+
+    <TradeModelPicker
+      :model-id="requestedModel"
+      :models="models"
+      :loading="catalogLoading"
+      :disabled="busy || autoRunning"
+      @select="chooseModel"
+    />
+    <div v-if="catalogError" class="flex flex-wrap items-center gap-2 text-sm text-destructive" role="alert">
+      <span>{{ catalogError }}</span>
+      <Button size="sm" variant="outline" @click="loadCatalog">Повторить</Button>
     </div>
+    <p v-else-if="staleSelection" class="text-sm text-destructive" role="alert" data-testid="trade-model-stale">
+      {{ explicitModel ? 'Модель из ссылки недоступна.' : 'Сохранённая модель недоступна.' }} Выберите модель из каталога.
+    </p>
+    <p v-if="error" class="text-sm text-destructive" role="alert">{{ error }}</p>
 
-    <!-- Phase 2: algorithm -->
-    <div
-      v-else-if="phase === 'algo'"
-      class="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center gap-4 py-6"
-      data-testid="trade-phase-algo"
-    >
-      <div class="flex flex-wrap items-end justify-between gap-2">
-        <div>
-          <p class="text-sm font-medium">Выберите способ торговли</p>
-          <p class="mt-1 text-xs text-muted-foreground">
-            Модели считают оценки по ценам. Новости — по заголовкам СМИ.
-          </p>
-        </div>
-        <Button size="sm" variant="ghost" @click="disconnect">Отключить счёт</Button>
+    <section v-if="!connected" class="flex flex-wrap items-end gap-2 rounded-lg border border-border p-3" data-testid="trade-phase-account">
+      <div class="grid min-w-48 flex-1 gap-1 text-xs">
+        <label for="trade-account" class="font-medium">Счёт</label>
+        <select id="trade-account" v-model="account" class="h-9 rounded border border-border bg-background px-2 text-sm">
+          <option value="virtual">Виртуальный</option>
+          <option value="real">Реальный БКС</option>
+        </select>
       </div>
-      <div class="grid gap-3 sm:grid-cols-2">
-        <button
-          type="button"
-          class="group rounded-xl border border-border bg-muted/20 p-5 text-left transition-colors hover:border-primary/50 hover:bg-primary/5"
-          data-testid="trade-algo-model"
-          @click="pickAlgo('model')"
-        >
-          <div class="mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-            <Brain class="h-5 w-5" />
-          </div>
-          <p class="text-base font-semibold tracking-tight">Модели</p>
-          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
-            Факторы, нейросеть или свой checkpoint — ручная торговля и авто.
-          </p>
-          <p class="mt-3 text-[11px] font-medium text-primary opacity-0 transition-opacity group-hover:opacity-100">
-            Открыть →
-          </p>
-        </button>
-        <button
-          type="button"
-          class="group rounded-xl border border-border bg-muted/20 p-5 text-left transition-colors hover:border-sky-500/50 hover:bg-sky-500/5"
-          data-testid="trade-algo-llm"
-          @click="pickAlgo('llm')"
-        >
-          <div class="mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-300">
-            <Newspaper class="h-5 w-5" />
-          </div>
-          <p class="text-base font-semibold tracking-tight">Новости</p>
-          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
-            Оценка по заголовкам: купить / держать / продать.
-          </p>
-          <p class="mt-3 text-[11px] font-medium text-sky-600 opacity-0 transition-opacity group-hover:opacity-100 dark:text-sky-300">
-            Открыть →
-          </p>
-        </button>
-      </div>
-    </div>
+      <Button :disabled="busy" data-testid="trade-connect" @click="connect()">Подключить</Button>
+    </section>
 
-    <p v-if="error" class="shrink-0 text-sm text-destructive">{{ error }}</p>
-
-    <!-- Phase 3: workspace -->
-    <template v-if="phase === 'work'">
-      <div
-        v-if="algo === 'model'"
-        class="shrink-0 space-y-2"
-        data-testid="trade-signal-tabs"
-      >
-        <div class="flex flex-wrap items-center gap-1">
-          <button
-            v-for="t in SIGNAL_TABS"
-            :key="t.id"
-            type="button"
-            class="rounded-md px-3 py-1.5 text-sm font-medium transition-colors"
-            :data-testid="`trade-signal-tab-${t.id}`"
-            :class="
-              signalId === t.id
-                ? 'bg-primary/15 text-primary'
-                : 'text-muted-foreground hover:bg-muted/40'
-            "
-            @click="pickSignal(t.id)"
-          >
-            {{ t.short }}
-          </button>
-          <span class="mx-1 h-4 w-px bg-border" />
-          <button
-            type="button"
-            class="rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:text-foreground"
-            data-testid="trade-switch-llm"
-            @click="pickAlgo('llm')"
-          >
-            Новости
-          </button>
-          <Button
-            class="ml-auto"
-            size="sm"
-            variant="ghost"
-            :disabled="pickBusy || !canUseTradeTickers || (!isNote && !model)"
-            data-testid="trade-picks-refresh"
-            @click="refreshPicks"
-          >
-            <RefreshCw class="h-3.5 w-3.5" :class="pickBusy ? 'animate-spin' : ''" />
-            {{ pickBusy ? '…' : 'Обновить' }}
-          </Button>
-        </div>
-
-        <div v-if="!isNote" class="flex flex-wrap gap-1" data-testid="trade-signal-modes">
-          <button
-            v-for="m in currentTab.modes"
-            :key="m.id"
-            type="button"
-            class="rounded-full border px-3 py-1 text-xs font-medium transition-colors"
-            :data-testid="`trade-signal-mode-${m.id}`"
-            :class="
-              currentMode.id === m.id
-                ? 'border-primary bg-primary/15 text-primary'
-                : 'border-border text-muted-foreground hover:bg-muted/40'
-            "
-            @click="pickSignalMode(m.id)"
-          >
-            {{ m.label }}
-          </button>
-        </div>
-
-        <div data-testid="trade-picks">
-          <p v-if="pickError" class="text-xs text-destructive">{{ pickError }}</p>
-          <p v-else-if="!canUseTradeTickers" class="text-xs text-muted-foreground">{{ tradeTickersError }}</p>
-          <p v-else-if="pickBusy && !pickTargets.length" class="text-xs text-muted-foreground">Считаем…</p>
-
-          <ul v-if="isNote && pickTargets.length" class="divide-y divide-border" data-testid="trade-note-signals">
-            <li v-for="row in pickTargets" :key="row.ticker" class="flex items-center justify-between gap-3 py-1 text-sm">
-              <span class="font-medium">{{ row.ticker }}</span>
-              <span>{{ row.side === 'long' ? 'Лонг' : row.side === 'short' ? 'Шорт' : 'Вне позиции' }}</span>
-              <span class="text-muted-foreground">{{ num(row.price ?? null, 2) }}</span>
-            </li>
-          </ul>
-          <div
-            v-else-if="!isNote && modeIsTopk && (longPicks.length || shortPicks.length)"
-            class="grid gap-2 md:grid-cols-2"
-          >
-            <div class="overflow-hidden rounded-md border border-border">
-              <p class="border-b border-border bg-muted/30 px-2 py-1 text-[10px] font-semibold uppercase text-buy">
-                Покупать
-              </p>
-              <button
-                v-for="(r, i) in longPicks"
-                :key="'L' + r.ticker"
-                type="button"
-                class="flex w-full items-center gap-2 border-b border-border px-2 py-1.5 text-left last:border-0 hover:bg-buy/10"
-                @click="openTickerInTerminal(r.ticker)"
-              >
-                <span class="w-4 text-[10px] text-muted-foreground">{{ i + 1 }}</span>
-                <span class="text-sm font-semibold">{{ r.ticker }}</span>
-                <span class="ml-auto text-xs text-buy">{{ fmtScore(r.score) }}</span>
-              </button>
-            </div>
-            <div class="overflow-hidden rounded-md border border-border">
-              <p class="border-b border-border bg-muted/30 px-2 py-1 text-[10px] font-semibold uppercase text-sell">
-                Продавать
-              </p>
-              <button
-                v-for="(r, i) in shortPicks"
-                :key="'S' + r.ticker"
-                type="button"
-                class="flex w-full items-center gap-2 border-b border-border px-2 py-1.5 text-left last:border-0 hover:bg-sell/10"
-                @click="openTickerInTerminal(r.ticker)"
-              >
-                <span class="w-4 text-[10px] text-muted-foreground">{{ i + 1 }}</span>
-                <span class="text-sm font-semibold">{{ r.ticker }}</span>
-                <span class="ml-auto text-xs text-sell">{{ fmtScore(r.score) }}</span>
-              </button>
-            </div>
-          </div>
-
-          <div v-else-if="!isNote && (modeIsZ || modeIsFinRlx) && weightedPicks.length" class="overflow-hidden rounded-md border border-border">
-            <button
-              v-for="r in weightedPicks"
-              :key="'W' + r.ticker"
-              type="button"
-              class="flex w-full items-center gap-2 border-b border-border px-2 py-1.5 text-left last:border-0 hover:bg-muted/40"
-              @click="openTickerInTerminal(r.ticker)"
-            >
-              <span class="w-14 text-sm font-semibold">{{ r.ticker }}</span>
-              <div class="relative h-1.5 min-w-0 flex-1 rounded-full bg-muted">
-                <div
-                  class="absolute inset-y-0 left-0 rounded-full"
-                  :class="r.weight >= 0 ? 'bg-buy' : 'bg-sell'"
-                  :style="{ width: `${Math.min(100, (Math.abs(r.weight) / maxAbsWeight) * 100)}%` }"
-                />
-              </div>
-              <span class="w-12 text-right text-xs" :class="r.weight >= 0 ? 'text-buy' : 'text-sell'">
-                {{ fmtPct(r.weight) }}
-              </span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div
-        v-else
-        class="flex shrink-0 items-center gap-2"
-        data-testid="trade-algo-switch"
-      >
-        <Button size="sm" variant="ghost" data-testid="trade-switch-model" @click="pickAlgo('model')">
-          ← Модели
+    <template v-if="workMode === 'manual'">
+      <TradeSignalSnapshot v-if="noteSignal" :key="noteSignal.id" :model-id="noteSignal.id" :tickers="noteSignal.tickers" />
+      <div v-if="connected" class="flex min-h-0 flex-1 flex-col gap-2">
+        <Button size="sm" variant="ghost" class="self-end" :aria-pressed="news" @click="news = !news">
+          {{ news ? 'Закрыть новости' : 'Новости' }}
         </Button>
-        <span class="text-sm text-muted-foreground">Новости</span>
-      </div>
-
-      <p v-if="algo === 'model' && isNote" class="text-sm text-muted-foreground" data-testid="trade-note-diagnostics">
-        Диагностика NoteTorch по последней закрытой свече. Автоторговля и симуляция в терминале доступны для Alpha.
-      </p>
-      <div v-else-if="workTab === 'desk'" class="min-h-0 flex-1">
         <LiveTerminal
-          :key="`${algo || 'model'}-${signalId}`"
-          class="h-full min-h-[640px]"
+          class="min-h-[640px] flex-1"
           embedded
-          :algo="algo || 'model'"
+          :algo="news ? 'llm' : alphaSignal ? 'model' : 'manual'"
+          :catalog-model="alphaSignal"
         />
-      </div>
-
-      <div v-else class="min-h-0 flex-1 overflow-auto pb-6">
-        <div class="mx-auto w-full max-w-2xl space-y-4">
-          <div class="grid grid-cols-3 gap-3">
-            <Stat label="Капитал" :value="money(equity)" />
-            <Stat label="Кэш" :value="money(cash)" />
-            <Stat label="Позиций" :value="positions.length" />
-          </div>
-          <Button
-            class="h-12 w-full text-base"
-            :variant="autoRunning ? 'destructive' : 'default'"
-            :disabled="busy || (!autoRunning && !canUseTradeTickers)"
-            data-testid="trade-auto-toggle"
-            @click="toggleAuto"
-          >
-            {{ autoRunning ? 'Стоп' : `Авто · ${currentTab.short}` }}
-          </Button>
-          <div class="flex items-center justify-between text-xs text-muted-foreground">
-            <span>{{ tradeTickers.length }} акций · {{ currentMode.label }} · {{ autoLevLabel }}</span>
-            <button
-              type="button"
-              class="rounded border border-border px-2 py-1"
-              :class="dryRun ? 'text-primary' : 'text-sell'"
-              :disabled="autoRunning"
-              data-testid="trade-dry-run"
-              @click="dryRun = !dryRun"
-            >
-              {{ dryRun ? 'Тест (без заявок)' : 'Боевой' }}
-            </button>
-          </div>
-          <div class="flex flex-wrap items-center gap-1" data-testid="trade-auto-leverage">
-            <span class="text-[10px] uppercase text-muted-foreground">Плечо</span>
-            <button
-              type="button"
-              class="rounded border px-2 py-0.5 text-[11px] font-semibold"
-              :class="
-                leverageMode === 'auto'
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground'
-              "
-              :disabled="autoRunning"
-              @click="leverageMode = 'auto'"
-            >
-              Авто
-            </button>
-            <button
-              v-for="n in leverageChoices"
-              :key="'autolev' + n"
-              type="button"
-              class="rounded border px-2 py-0.5 text-[11px] font-semibold"
-              :class="
-                leverageMode === n
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground'
-              "
-              :disabled="autoRunning"
-              @click="leverageMode = n"
-            >
-              ×{{ n }}
-            </button>
-          </div>
-          <DataTable v-if="rows.length" :columns="cols" :rows="rows" />
-
-          <div class="space-y-2 border-t border-border pt-4" data-testid="trade-auto-sim">
-            <div class="flex items-baseline justify-between gap-2">
-              <p class="text-sm font-medium">Симуляция по датам</p>
-              <Badge v-if="simRunId" variant="secondary" class="normal-case tracking-normal">
-                {{ simRunId }}
-              </Badge>
-            </div>
-            <p class="text-[11px] text-muted-foreground">
-              {{ currentTab.label }} · {{ currentMode.label }} — история сделок модели на выбранном периоде
-            </p>
-            <div class="grid grid-cols-2 gap-2">
-              <label class="block text-[10px] uppercase text-muted-foreground">
-                С
-                <Input v-model="simFrom" type="date" class="mt-1" data-testid="trade-sim-from" />
-              </label>
-              <label class="block text-[10px] uppercase text-muted-foreground">
-                По
-                <Input v-model="simTo" type="date" class="mt-1" data-testid="trade-sim-to" />
-              </label>
-            </div>
-            <Button
-              class="w-full"
-              variant="outline"
-              :disabled="simBusy || !canUseTradeTickers"
-              data-testid="trade-sim-run"
-              @click="runAutoSim"
-            >
-              {{ simBusy ? 'Считаем…' : 'Запустить симуляцию' }}
-            </Button>
-            <p v-if="simError" class="text-sm text-destructive">{{ simError }}</p>
-
-            <div v-if="simMetrics" class="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <Stat label="Доходность" :value="simRetLabel" />
-              <Stat
-                label="Sharpe"
-                :value="
-                  toNum(simMetrics.sharpe) != null
-                    ? Number(simMetrics.sharpe).toFixed(2)
-                    : '—'
-                "
-              />
-              <Stat
-                label="Max DD"
-                :value="
-                  toNum(simMetrics.max_dd) != null
-                    ? `${(Number(simMetrics.max_dd) * 100).toFixed(1)}%`
-                    : '—'
-                "
-              />
-              <Stat label="Сделок" :value="simTradesTotal" />
-              <Stat
-                label="Плечо прогона"
-                :value="
-                  toNum((simMetrics.engine as Record<string, unknown> | undefined)?.leverage) != null
-                    ? `×${Number((simMetrics.engine as Record<string, unknown>).leverage)}`
-                    : autoLevLabel
-                "
-              />
-            </div>
-            <EquityChart
-              v-if="simEquity?.equity?.length"
-              :times="simEquity.time"
-              :equity="simEquity.equity"
-              :height="160"
-              class="h-40 w-full"
-            />
-            <DataTable
-              v-if="simTradeRows.length"
-              :columns="simTradeCols"
-              :rows="simTradeRows"
-            />
-            <p
-              v-else-if="simRunId && !simBusy"
-              class="text-xs text-muted-foreground"
-            >
-              Прогон готов, сделок нет за период
-            </p>
-          </div>
-        </div>
       </div>
     </template>
 
+    <section v-else class="grid gap-3" aria-label="Автоторговля">
+      <div v-if="autoRunning || autoModel" class="grid gap-2 rounded-lg border border-border p-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-semibold">Автоторговля</h2>
+          <Button
+            v-if="autoRunning || connected"
+            :disabled="busy || (!autoRunning && !canStart)"
+            :variant="autoRunning ? 'destructive' : 'default'"
+            data-testid="trade-auto-toggle"
+            @click="changeAuto()"
+          >{{ autoRunning ? 'Остановить авто' : 'Запустить авто' }}</Button>
+        </div>
+        <label v-if="autoModel" class="flex items-center gap-2 text-sm">
+          <input v-model="dryRun" type="checkbox" class="accent-primary" :disabled="autoRunning || busy || !canSendOrders" data-testid="trade-dry-run" />
+          Режим проверки без заявок
+        </label>
+        <p v-if="realAccount && !canSendOrders" class="text-xs text-muted-foreground">Для этой модели на реальном счёте доступна проверка без заявок.</p>
+        <p v-if="autoModel && !hasTradeTickers" class="text-xs text-muted-foreground">
+          Выберите не менее двух торговых бумаг.
+          <RouterLink to="/universe" class="text-primary hover:underline">Открыть список</RouterLink>
+        </p>
+      </div>
+      <p v-else-if="selected" class="text-sm text-muted-foreground" data-testid="trade-auto-unavailable">
+        Для этой модели авто недоступно.
+      </p>
+      <p v-else-if="!catalogLoading && !staleSelection" class="text-sm text-muted-foreground">
+        Выберите модель, доступную для автоторговли.
+      </p>
+
+      <p v-if="autoRunning && auto?.last_error" role="alert" class="text-xs text-destructive">{{ auto.last_error }}</p>
+      <AlphaTradeOptions
+        v-if="alphaAuto"
+        v-model:allocation="allocation"
+        v-model:topk="topk"
+        v-model:rebalance="rebalance"
+        v-model:meta="meta"
+        v-model:leverage="leverage"
+        :disabled="busy || autoRunning"
+      />
+      <details v-if="autoModel && connected" class="space-y-2 rounded-lg border border-border px-3 py-2" data-testid="trade-picks">
+        <summary class="cursor-pointer text-sm font-medium">Целевой портфель</summary>
+        <Button size="sm" variant="outline" :disabled="previewBusy || !hasTradeTickers" data-testid="trade-picks-refresh" @click="preview">
+          {{ previewBusy ? 'Рассчитываем…' : 'Рассчитать веса' }}
+        </Button>
+        <p v-if="previewError" role="alert" class="text-xs text-destructive">{{ previewError }}</p>
+        <DataTable v-if="formattedPreview.length" :columns="previewColumns" :rows="formattedPreview" />
+        <p v-else-if="previewReady" class="text-xs text-muted-foreground">Модель не предложила позиций.</p>
+      </details>
+      <AlphaTradeSimulation
+        v-if="alphaAuto"
+        :key="autoModel?.id"
+        :settings="{ ...autoSettings, cash: toNum(status?.equity) ?? 1_000_000 }"
+        :disabled="!hasTradeTickers"
+      />
+    </section>
+
     <ConfirmBar
       :open="confirm != null"
-      :title="confirm === 'connect' ? 'Реальный счёт БКС?' : 'Боевой авто-режим?'"
+      :title="confirm === 'connect' ? 'Подключить реальный счёт БКС?' : 'Запустить авто с заявками?'"
       :confirm-label="confirm === 'connect' ? 'Подключить' : 'Запустить'"
-      @confirm="onConfirm"
+      @confirm="confirmAction"
       @cancel="confirm = null"
     />
-  </div>
+  </main>
 </template>

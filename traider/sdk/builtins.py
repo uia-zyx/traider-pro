@@ -186,6 +186,7 @@ def _train_note_torch(context: TrainingContext) -> dict[str, Any]:
 
 CROSS_SECTIONAL_ID = "train_cross_sectional"
 PORTFOLIO_RL_ID = "train_portfolio_rl"
+NOTE_TORCH_ID = "train_note_torch"
 
 
 def _portfolio_config(context: TrainingContext) -> tuple[list[str], int, str | None]:
@@ -218,5 +219,5 @@ def builtin_algorithms() -> tuple[TrainingAlgorithm, ...]:
         _BuiltinAlgorithm("train_alpha_rank", "Rank Alpha", _train_alpha_rank),
         _BuiltinAlgorithm("nested_wf_rank", "Nested Walk-Forward Rank", _nested_wf_rank),
         _BuiltinAlgorithm("train_rl_sweep", "RL Sweep", _train_rl_sweep),
-        _BuiltinAlgorithm("train_note_torch", "NoteTorch", _train_note_torch),
+        _BuiltinAlgorithm(NOTE_TORCH_ID, "NoteTorch", _train_note_torch),
     )

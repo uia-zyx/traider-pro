@@ -4,7 +4,8 @@ import { RouterLink } from "vue-router"
 import { ArrowDownRight, ArrowRight, ArrowUpRight, CandlestickChart, Layers } from "lucide-vue-next"
 import JobStrip from "@/components/desk/JobStrip.vue"
 import { api, request } from "@/lib/api"
-import { isPortfolioRlJob, type PortfolioReport } from "@/lib/portfolioRl"
+import { LAB_ALGORITHMS, labTrainingAlgorithm, type PortfolioReport } from "@/lib/portfolioRl"
+import { trainingRunName, trainingRunTime } from "@/lib/trainingRuns"
 import { money, num, pct, toNum } from "@/lib/format"
 import { useJobsStore } from "@/stores/jobs"
 
@@ -14,9 +15,12 @@ const reportLoading = ref(false)
 const reportError = ref(false)
 const account = shallowRef<Record<string, unknown> | null>(null)
 const loading = ref(true)
-const latestRun = computed(() => jobs.jobs
-  .filter((job) => isPortfolioRlJob(job) && job.status === "completed")
-  .sort((left, right) => right.created_at.localeCompare(left.created_at))[0]?.id)
+const latestJob = computed(() => jobs.jobs
+  .filter((job) => labTrainingAlgorithm(job) && job.status === "completed")
+  .sort((left, right) => (right.finished_at ?? right.created_at).localeCompare(left.finished_at ?? left.created_at))[0])
+const latestRun = computed(() => latestJob.value?.id)
+const latestAlgorithm = computed(() => labTrainingAlgorithm(latestJob.value) ?? "portfolio_rl")
+const latestTitle = computed(() => LAB_ALGORITHMS[latestAlgorithm.value].title)
 
 watch(latestRun, async (id, _, invalidate) => {
   const controller = new AbortController()
@@ -105,12 +109,15 @@ const accountMode = computed(() => {
       <article class="rounded-xl border border-border bg-card p-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="flex items-center gap-2 text-sm font-semibold">
-            <Layers class="size-4 shrink-0 text-primary" aria-hidden="true" /> Портфельная RL‑модель
+            <Layers class="size-4 shrink-0 text-primary" aria-hidden="true" /> {{ latestTitle }}
           </h3>
-          <RouterLink v-if="latestRun" :to="{ name: 'lab', query: { step: '4', run: latestRun } }" class="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline">
+          <RouterLink v-if="latestRun" :to="{ name: 'lab', query: { algo: latestAlgorithm, step: '4', run: latestRun } }" class="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline">
             Открыть отчёт <ArrowUpRight class="size-4" aria-hidden="true" />
           </RouterLink>
         </div>
+        <p v-if="latestJob" class="mt-2 break-words text-xs text-muted-foreground" data-testid="home-training-run">
+          {{ trainingRunName(latestJob, latestTitle) }}<span v-if="trainingRunTime(latestJob)"> · {{ trainingRunTime(latestJob) }}</span>
+        </p>
         <p v-if="reportLoading" class="mt-3 text-sm text-muted-foreground" role="status">Загрузка…</p>
         <p v-else-if="reportError" class="mt-3 text-sm text-muted-foreground">Отчёт недоступен.</p>
         <template v-else-if="report?.holdout">

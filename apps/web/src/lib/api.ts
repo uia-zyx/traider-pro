@@ -100,6 +100,20 @@ export type ModelInfo = {
   meta?: Record<string, unknown> | null
 }
 
+export type ModelCatalogEntry = {
+  id: string
+  name: string
+  algorithm_id: string
+  kind: "alpha" | "portfolio_rl" | "note_torch" | "cross_sectional" | "rl"
+  finished_at: string | null
+  tickers?: string[]
+  status: "validated" | "research_candidate" | "rejected" | "archived"
+  capabilities: { manual: boolean; signal: boolean; auto: boolean; real_auto?: boolean }
+  job_id?: string
+  holdout?: { ret?: number | null; sharpe?: number | null; max_dd?: number | null; n_days?: number | null } | null
+  reason?: string
+}
+
 export type RlExecution = {
   fee_rate?: number
   slippage?: number
@@ -308,6 +322,20 @@ export const api = {
   },
   listModels: (kind?: string) =>
     request<ModelInfo[]>(`/api/models${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`),
+  listModelCatalog: () => request<ModelCatalogEntry[]>("/api/models/catalog"),
+  scoreCatalogModel: (id: string, options?: { tickers?: string[]; lookback_days?: number; series_ticker?: string; series_limit?: number }) =>
+    request<{
+      ok: boolean
+      model: string
+      signal?: string
+      scored_at?: number
+      rows: Array<{ ticker: string; score: number; close?: number; time?: number }>
+      series?: Array<{ time: number; score: number; close?: number }>
+    }>("/api/models/catalog/score", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...options, id }),
+    }),
   getModel: (id: string) =>
     request<ModelInfo>(`/api/models/by-id?id=${encodeURIComponent(id)}`),
   getModelMetrics: (id: string) =>
@@ -520,6 +548,7 @@ export const api = {
       body: JSON.stringify(body || { dry_run: true }),
     }),
   autoLiveStart: (body?: {
+    model_id?: string
     model?: string
     tickers?: string[]
     lookback_days?: number
@@ -542,6 +571,7 @@ export const api = {
   autoLiveStop: () =>
     request<Record<string, unknown>>("/api/live/auto/stop", { method: "POST" }),
   autoLiveRunOnce: (body?: {
+    model_id?: string
     model?: string
     tickers?: string[]
     lookback_days?: number
@@ -557,6 +587,7 @@ export const api = {
   autoLiveSimulate: (body: {
     date_from: string
     date_to: string
+    model_id?: string
     model?: string
     tickers?: string[]
     lookback_days?: number

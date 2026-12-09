@@ -42,6 +42,13 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
     if result["bc_target"] == "net_edge":
         horizons = ", ".join(str(horizon) for horizon in result["bc_horizons"])
         warm_start = f"чистый результат сделки на горизонтах {horizons} баров обучающего периода"
+    robust = bv.get("robust_validation")
+    validation_details = ""
+    if robust:
+        validation_details = (
+            f"Медиана доходности по подокнам {robust['median_return']:.2%}. "
+            f"Медиана превышения базовой стратегии {robust['median_excess_return']:.2%}."
+        )
     last_year = h.get("trailing_year")
     annual_row = (
         f"{last_year['ret']:.2%}, просадка {last_year['max_dd']:.2%}, "
@@ -70,6 +77,8 @@ diagnosis: {diag}
 | Trades | {bv.get("n_trades")} |
 | Торговые дни | {bv.get("n_days")} |
 | Пройдены фильтры валидации | {"да" if result["validation_eligible"] else "нет"} |
+
+{validation_details}
 
 ## Holdout
 

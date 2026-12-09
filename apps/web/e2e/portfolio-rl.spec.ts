@@ -23,7 +23,7 @@ test("trains the primary strategy on at least 15 distinct stocks, reports its ow
       }
       return route.fulfill({ json: [initialJob] })
     }
-    if (path === "/api/jobs/cross-1/events") return route.fulfill({ contentType: "text/event-stream", body: `event: done\ndata: ${JSON.stringify({ ...initialJob, id: "cross-1", config: submitted?.config })}\n\n` })
+    if (path === "/api/jobs/cross-1/events") return route.fulfill({ contentType: "text/event-stream", body: `event: done\ndata: ${JSON.stringify({ ...initialJob, id: "cross-1", finished_at: "2026-12-09T12:15:00Z", config: submitted?.config })}\n\n` })
     if (path === "/api/jobs/other-universe/result") unrelatedReads++
     if (path === "/api/jobs/cross-1/result") return route.fulfill({ json: {
       status: "rejected",
@@ -57,11 +57,14 @@ test("trains the primary strategy on at least 15 distinct stocks, reports its ow
   await page.getByTestId("portfolio-rl-epochs").fill("5")
   await expect(page.getByTestId("portfolio-rl-start")).toBeDisabled()
   await page.getByTestId("portfolio-rl-epochs").fill("24")
+  await page.getByTestId("lab-run-name").fill("  Проверка портфеля  ")
   await page.getByTestId("portfolio-rl-start").click()
-  await expect.poll(() => submitted).toEqual({ type: "train_sdk", config: { algorithm_id: algorithmId, parameters: { tickers: [...tickers].sort(), epochs: 24 } } })
+  await expect.poll(() => submitted).toEqual({ type: "train_sdk", config: { algorithm_id: algorithmId, name: "Проверка портфеля", parameters: { tickers: [...tickers].sort(), epochs: 24 } } })
+  await expect(page.getByTestId("lab-training-status")).toContainText("Проверка портфеля · Завершён 09.12.2026, 15:15 МСК")
   await page.getByTestId("wizard-next").click()
   const report = page.getByTestId("portfolio-rl-report")
   await expect(report).toContainText("-0.50")
+  await expect(report.getByTestId("lab-report-run")).toContainText("Проверка портфеля · Завершён 09.12.2026, 15:15 МСК")
   await expect(report).toContainText("Проверка отклонила стратегию")
   await expect(report).toContainText("При удвоенных издержках доходность не положительна")
   await expect(report).toContainText("Цель Sharpe 5–10")

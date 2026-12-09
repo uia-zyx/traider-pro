@@ -421,6 +421,7 @@ class AutoScoreBody(BaseModel):
 
 
 class AutoPortfolioOptions(BaseModel):
+    model_id: str | None = Field(default=None, min_length=1, max_length=240)
     weight_mode: str | None = None
     topk: int | None = Field(default=None, ge=1, le=15)
     use_meta_size: bool | None = None
@@ -475,14 +476,27 @@ class AutoSimulateBody(AutoPortfolioOptions):
     leverage: float | None = Field(default=None, ge=1, le=50)
 
 
+def _auto_model(body: AutoProposeBody | AutoStartBody | AutoSimulateBody, *, real: bool = False) -> tuple[str | None, str | None]:
+    if body.model_id is None:
+        return body.model, body.signal
+    if body.model is not None or body.signal not in (None, "alpha"):
+        raise HTTPException(status_code=422, detail="Выберите одну модель из каталога")
+    from traider.api.model_catalog import resolve_catalog_model
+
+    _, path = resolve_catalog_model(body.model_id, "real_auto" if real else "auto")
+    return str(path), "alpha"
+
+
 @router.get("/auto/status")
 def auto_status() -> dict:
+    from traider.api.model_catalog import alpha_model_id
     from traider.live.auto import get_auto_engine
 
-    eng = get_auto_engine()
+    status = get_auto_engine().status()
     sess = get_live_session()
     return {
-        **eng.status(),
+        **status,
+        "model_id": alpha_model_id(status.get("model_path")) if status.get("signal") == "alpha" else None,
         "session": {
             "connected": sess.connected,
             "trading_mode": sess.trading_mode,
@@ -495,15 +509,16 @@ def auto_start(body: AutoStartBody | None = None) -> dict:
     from traider.live.auto import get_auto_engine
 
     body = body or AutoStartBody()
+    model, signal = _auto_model(body, real=body.allow_real and not body.dry_run)
     try:
         return get_auto_engine().start(
-            model_path=body.model,
+            model_path=model,
             tickers=body.tickers,
             lookback_days=body.lookback_days,
             interval_sec=body.interval_sec,
             dry_run=body.dry_run,
             allow_real=body.allow_real,
-            signal=body.signal,
+            signal=signal,
             auto_leverage=body.auto_leverage,
             leverage=body.leverage,
             portfolio_cfg=body.portfolio_overrides(),
@@ -529,20 +544,21 @@ def auto_run_once(body: AutoStartBody | None = None) -> dict:
     from traider.live.auto import get_auto_engine, resolve_model_path
 
     body = body or AutoStartBody()
+    model, signal = _auto_model(body, real=body.allow_real and not body.dry_run)
     eng = get_auto_engine()
     try:
-        if str(body.signal or "").strip().lower() in {"note", "note_torch", "rl_note"}:
-            return eng.run_once(signal=body.signal)
-        if body.model:
+        if str(signal or "").strip().lower() in {"note", "note_torch", "rl_note"}:
+            return eng.run_once(signal=signal)
+        if model:
             try:
-                eng.model_path = resolve_model_path(body.model)
+                eng.model_path = resolve_model_path(model)
             except FileNotFoundError:
-                if (body.signal or "alpha") == "alpha":
+                if (signal or "alpha") == "alpha":
                     raise
         if body.tickers:
             eng.tickers = [t.upper() for t in body.tickers]
-        if body.signal:
-            eng.signal = body.signal
+        if signal:
+            eng.signal = signal
         eng.lookback_days = body.lookback_days
         eng.auto_dry_run = body.dry_run
         eng.auto_allow_real = body.allow_real and not body.dry_run
@@ -555,7 +571,8 @@ def auto_run_once(body: AutoStartBody | None = None) -> dict:
         return eng.run_once(
             dry_run=body.dry_run,
             allow_real=body.allow_real and not body.dry_run,
-            model_path=body.model,
+            model_path=model,
+            signal=signal,
             tickers=body.tickers,
             portfolio_cfg=body.portfolio_overrides(),
         )
@@ -592,14 +609,15 @@ def auto_propose(body: AutoProposeBody | None = None) -> dict:
     from traider.live.auto import get_auto_engine
 
     body = body or AutoProposeBody()
+    model, signal = _auto_model(body)
     try:
         overrides = body.portfolio_overrides()
         return get_auto_engine().propose(
-            model_path=body.model,
+            model_path=model,
             tickers=body.tickers,
             lookback_days=body.lookback_days,
             cash=body.cash,
-            signal=body.signal,
+            signal=signal,
             portfolio_cfg=overrides or None,
             auto_leverage=body.auto_leverage,
             leverage=body.leverage,
@@ -632,6 +650,7 @@ def auto_simulate(body: AutoSimulateBody) -> dict:
     """Офлайн-симуляция авто: даты → сделки модели + equity (logs/sims/auto_sim_*)."""
     from traider.live.auto_sim import simulate_auto
 
+    model, signal = _auto_model(body)
     overrides = body.portfolio_overrides()
     if body.auto_leverage:
         overrides["auto_leverage"] = True
@@ -641,9 +660,9 @@ def auto_simulate(body: AutoSimulateBody) -> dict:
         return simulate_auto(
             date_from=body.date_from,
             date_to=body.date_to,
-            signal=body.signal,
+            signal=signal,
             tickers=body.tickers,
-            model=body.model,
+            model=model,
             lookback_days=body.lookback_days,
             initial_cash=body.cash,
             portfolio_cfg=overrides or None,

@@ -242,6 +242,23 @@ class VectorizedMoexEnv:
         return mkt_win, port_state
 
     def step(self, actions):
+        return self.step_held(actions, 1)
+
+    def step_held(self, actions, bars: int):
+        """Hold one decision across bars and return the next decision observation."""
+        if bars < 1 or self.ep_len % bars:
+            raise ValueError("the holding interval must divide the episode length")
+        reward, done = self._advance_bar(actions)
+        if bars > 1:
+            for _ in range(1, bars):
+                next_reward, next_done = self._advance_bar(actions)
+                reward = reward + torch.where(done, 0.0, next_reward)
+                done = done | next_done
+            reward = (reward / bars ** 0.5).clamp(-8.0, 8.0)
+        self._reset_done(done)
+        return self._get_obs(), reward, done
+
+    def _advance_bar(self, actions):
         target_pos = actions.float() - 1.0
         curr_p = self.prices[self.t]
         next_p = self.prices[self.t + 1]
@@ -329,6 +346,9 @@ class VectorizedMoexEnv:
         # Keep PPO value targets stable (stage2 DD pens used to explode loss)
         reward = torch.clamp(reward, -8.0, 8.0)
         done = (self.step_count >= self.ep_len) | (self.equity <= 0.0)
+        return reward, done
+
+    def _reset_done(self, done):
         if done.any():
             done_idx = done.nonzero(as_tuple=True)[0]
             max_start = self.total_steps - self.ep_len - 2
@@ -342,4 +362,3 @@ class VectorizedMoexEnv:
             self.max_pnl[done_idx] = 0.0
             self.equity[done_idx] = 1.0
             self.peak_eq[done_idx] = 1.0
-        return self._get_obs(), reward, done
