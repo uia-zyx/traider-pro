@@ -1,0 +1,9 @@
+{
+  "tickers": [
+    "SBER", "GAZP", "LKOH", "SIBN", "MGNT", "ROSN", "NVTK", "SBERP",
+    "CHMF", "ALRS", "TATN", "NLMK", "SNGSP", "IRAO", "PHOR", "GTRK",
+    "SNGS", "MTSS", "KROT", "MAGN", "MOEX", "RUAL"
+  ],
+  "epochs": 24,
+  "end": "2026-12-08"
+}

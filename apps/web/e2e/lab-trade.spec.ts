@@ -46,7 +46,7 @@ test.describe("Lab wizard", () => {
       return route.fulfill({ status: 200, json: {} })
     })
 
-    await page.goto("/pipeline")
+    await page.goto("/pipeline?algo=alpha")
     await expect(page.getByTestId("lab-wizard")).toBeVisible()
     await expect(page.getByTestId("wizard-panel-1")).toBeVisible()
     await expect(page.getByTestId("ticker-picker")).toBeVisible()
@@ -292,7 +292,6 @@ test("mobile grouped menu reaches models, replays and providers", async ({ page 
 })
 
 test("NoteTorch shows its own held-out report and saved equity", async ({ page }) => {
-  await page.addInitScript(() => sessionStorage.setItem("traider.lab.algo", "note_torch"))
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname
     if (path === "/api/jobs") {
@@ -316,7 +315,7 @@ test("NoteTorch shows its own held-out report and saved equity", async ({ page }
     if (["/api/data/tickers", "/api/models"].includes(path)) return route.fulfill({ json: [] })
     return route.fulfill({ json: {} })
   })
-  await page.goto("/lab?step=4")
+  await page.goto("/lab?algo=note_torch&step=4")
   await expect(page.getByText("Отложенный тест NoteTorch", { exact: true })).toBeVisible()
   await expect(page.getByText("Капитал после издержек · старт 1,00", { exact: true })).toBeVisible()
   await expect(page.getByText("Выбор на валидации · Имитационное обучение", { exact: false })).toBeVisible()

@@ -11,7 +11,7 @@ from traider.api.deps import get_job_manager
 from traider.api.equity import equity_series
 from traider.api.job_results import read_job_json
 from traider.api.schemas import CreateJobRequest, JobOut
-from traider.sdk.application import BUILTIN_IDS, enabled_plugins
+from traider.sdk.application import LEGACY_JOB_IDS, sdk_job_allowed
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -28,9 +28,9 @@ def _out(job) -> JobOut:
 def create_job(body: CreateJobRequest) -> JobOut:
     if body.type == "train_sdk":
         algorithm = body.config.get("algorithm_id")
-        if not isinstance(algorithm, str) or algorithm in BUILTIN_IDS or not isinstance(body.config.get("parameters", {}), dict):
+        if not isinstance(algorithm, str) or algorithm in LEGACY_JOB_IDS or not isinstance(body.config.get("parameters", {}), dict):
             raise HTTPException(status_code=422, detail="Укажите ID установленного алгоритма и объект параметров")
-        if algorithm not in enabled_plugins():
+        if not sdk_job_allowed(algorithm):
             raise HTTPException(status_code=404, detail="Алгоритм SDK не подключён")
     mgr = get_job_manager()
     try:

@@ -12,6 +12,8 @@ import LabAlphaTraining from "@/components/training/LabAlphaTraining.vue"
 import LabNoteTraining from "@/components/training/LabNoteTraining.vue"
 import LabAlphaSimulation from "@/components/training/LabAlphaSimulation.vue"
 import LabTrainingLog from "@/components/training/LabTrainingLog.vue"
+import LabCrossSectionalTraining from "@/components/training/LabCrossSectionalTraining.vue"
+import { CROSS_SECTIONAL_MAX_TICKERS, CROSS_SECTIONAL_MOEX_TICKERS, crossSectionalJobTickers, crossSectionalTickers, crossSectionalUniverseError, isCrossSectionalJob, matchesCrossSectionalTickers } from "@/lib/crossSectional"
 import { jobStatusLabel } from "@/lib/jobPresentation"
 import JobStrip from "@/components/desk/JobStrip.vue"
 import DataTable from "@/components/desk/DataTable.vue"
@@ -30,6 +32,7 @@ import {
 import { useJobsStore } from "@/stores/jobs"
 import { useLabStore } from "@/stores/lab"
 
+const LabCrossSectionalReport = defineAsyncComponent(() => import("@/components/training/LabCrossSectionalReport.vue"))
 const RlLabStages = defineAsyncComponent(() => import("@/components/training/RlLabStages.vue"))
 
 const route = useRoute()
@@ -40,19 +43,23 @@ const lab = useLabStore()
 const step = ref<WizardStep>(1)
 const showLog = ref(false)
 
-type LabAlgo = "alpha" | "note_torch" | "rl"
+type LabAlgo = "cross_sectional" | "alpha" | "note_torch" | "rl"
+const ALGORITHM_DRAFT_KEY = "traider.lab.algo.v2"
 const NOTE_TORCH_5 = ["MTLR", "AFKS", "MAGN", "RUAL", "AFLT"] as const
-const labAlgo = ref<LabAlgo>("alpha")
+const labAlgo = ref<LabAlgo>("cross_sectional")
 const algoOptions = [
+  { id: "cross_sectional", title: "Кросс-секционная модель", description: "Сравнивает 15–30 акций на общих торговых датах и формирует портфель." },
   { id: "alpha", title: "LightGBM", description: "Ранжирует акции и проверяет результат по последовательным периодам." },
   { id: "note_torch", title: "NoteTorch", description: "Обучает торговую политику и проверяет её на отложенных данных." },
   { id: "rl", title: "RL", description: "Сравнивает торговых агентов на выбранных акциях." },
 ] as const
+const crossSectional = computed(() => labAlgo.value === "cross_sectional")
+const researchOpen = ref(false)
 const alpha = computed(() => labAlgo.value === "alpha")
 const note = computed(() => labAlgo.value === "note_torch")
 const rl = computed(() => labAlgo.value === "rl")
 const supervisedAlgo = computed(() => note.value ? "note_torch" : "alpha")
-const algoName = computed(() => algoOptions.find(({ id }) => id === labAlgo.value)?.title ?? "LightGBM")
+const algoName = computed(() => algoOptions.find(({ id }) => id === labAlgo.value)?.title ?? "Кросс-секционная модель")
 const steps = [
   { id: 1, title: "Акции" },
   { id: 2, title: "Алгоритм" },
@@ -69,7 +76,7 @@ const savedTickerKey = ref<string | null>(null)
 const alphaRun = shallowRef<{ id: string; modelId: string; tickers: string[] } | null>(null)
 const tickerKey = (tickers: string[]) => [...tickers].sort().join(",")
 const listSaved = computed(() => savedTickerKey.value === tickerKey(lab.tickers))
-const canOpenAuto = computed(() => lab.tickers.length > 0 && listSaved.value && !savingPrefs.value)
+const canOpenAuto = computed(() => !crossSectional.value && lab.tickers.length > 0 && listSaved.value && !savingPrefs.value)
 const selectedTradeModel = computed(() => alpha.value && alphaRun.value && tickerKey(alphaRun.value.tickers) === tickerKey(lab.tickers) ? alphaRun.value.modelId : undefined)
 const tradeAutoLocation = computed(() => ({
   path: "/trade",
@@ -81,7 +88,7 @@ const importingTickers = ref(false)
 const screenMessage = ref("")
 const preparing = ref(false)
 const trainError = ref("")
-const screenInterval = ref<"1h" | "1d">("1h")
+const screenInterval = ref<"1h" | "1d">("1d")
 const screenTopN = ref(15)
 const screenMinVal = ref(5_000_000)
 type ScreenRow = {
@@ -143,22 +150,24 @@ const windowError = computed(() => {
   if (alpha.value && (!Number.isInteger(lab.horizon) || lab.horizon < 6)) return "Укажите горизонт от 6 баров."
   return ""
 })
+const crossUniverseError = computed(() => crossSectionalUniverseError(lab.tickers))
 const minTickers = computed(() => rl.value ? 1 : 2)
 const enoughTickers = computed(() => lab.tickers.length >= minTickers.value)
 const canTrain = computed(() => enoughTickers.value && !windowError.value)
 const stepOk = computed(() => {
   if (step.value === 1) return lab.tickers.length > 0 && !importingTickers.value
-  if (step.value === 2) return enoughTickers.value && (rl.value || !windowError.value)
+  if (step.value === 2) return crossSectional.value ? !crossUniverseError.value : enoughTickers.value && (rl.value || !windowError.value)
   return true
 })
-const jobTypes = computed<readonly JobType[]>(() => alpha.value ? ["train_alpha_rank", "nested_wf_rank"] : note.value ? ["train_note_torch"] : ["train_rl_sweep", "backtest_rl"])
+const jobTypes = computed<readonly JobType[]>(() => crossSectional.value ? ["train_sdk"] : alpha.value ? ["train_alpha_rank", "nested_wf_rank"] : note.value ? ["train_note_torch"] : ["train_rl_sweep", "backtest_rl"])
 const latestTraining = computed(() => {
   const key = tickerKey(lab.tickers)
   return jobs.jobs.find((job) => jobTypes.value.includes(job.type) && Array.isArray(job.config?.tickers) && tickerKey(job.config.tickers.map(String)) === key)
 })
 const matchingJob = computed(() => {
-  const type = (jobs.running ?? jobs.active)?.type
-  return type != null && jobTypes.value.includes(type)
+  const job = jobs.running ?? jobs.active
+  if (crossSectional.value) return !!job && isCrossSectionalJob(job) && matchesCrossSectionalTickers(crossSectionalJobTickers(job), lab.tickers)
+  return !!job && jobTypes.value.includes(job.type)
 })
 watch(() => jobs.running?.id, (id) => {
   if (id && matchingJob.value) showLog.value = true
@@ -202,7 +211,12 @@ async function ensureTrainData() {
 function toggleScreenTicker(t: string) {
   const u = t.toUpperCase()
   if (lab.tickers.includes(u)) lab.tickers = lab.tickers.filter((x) => x !== u)
-  else lab.tickers = [...lab.tickers, u]
+  else if (!crossSectional.value || lab.tickers.length < CROSS_SECTIONAL_MAX_TICKERS) lab.tickers = [...lab.tickers, u]
+}
+
+function chooseScreened() {
+  const tickers = screenRows.value.map((row) => row.ticker)
+  lab.tickers = crossSectional.value ? crossSectionalTickers(tickers.slice(0, CROSS_SECTIONAL_MAX_TICKERS)) : tickers
 }
 
 async function runMoexScreen() {
@@ -253,7 +267,7 @@ async function saveTradeTickers() {
 }
 
 async function runTraining(walkForwardOnly = false) {
-  if (busy.value || !canTrain.value || rl.value) return
+  if (busy.value || !canTrain.value || rl.value || crossSectional.value) return
   preparing.value = true
   trainError.value = ""
   showLog.value = true
@@ -311,8 +325,8 @@ onMounted(() => {
   try {
     const savedStep = route.query.step ?? sessionStorage.getItem("traider.lab.step")
     if (savedStep) step.value = clampStep(Number(savedStep))
-    const algo = route.query.algo ?? sessionStorage.getItem("traider.lab.algo")
-    if (algo === "alpha" || algo === "note_torch" || algo === "rl") labAlgo.value = algo
+    const algo = route.query.algo ?? sessionStorage.getItem(ALGORITHM_DRAFT_KEY)
+    if (algoOptions.some(({ id }) => id === algo)) labAlgo.value = algo as LabAlgo
   } catch {
     /* Session storage may be unavailable. */
   }
@@ -323,17 +337,18 @@ onMounted(() => {
 
 watch(() => route.query.universe, () => void importSavedTickers())
 watch(() => route.query.algo, (algo) => {
-  if (algo === "alpha" || algo === "note_torch" || algo === "rl") labAlgo.value = algo
+  if (algoOptions.some(({ id }) => id === algo)) labAlgo.value = algo as LabAlgo
 })
 watch(() => route.query.step, (stepQuery) => {
   if (typeof stepQuery === "string") step.value = clampStep(Number(stepQuery))
 })
 
 watch(labAlgo, (a) => {
+  researchOpen.value = a !== "cross_sectional"
   if (!matchingJob.value) showLog.value = false
   screenMessage.value = ""
   try {
-    sessionStorage.setItem("traider.lab.algo", a)
+    sessionStorage.setItem(ALGORITHM_DRAFT_KEY, a)
   } catch {
     /* ignore */
   }
@@ -373,18 +388,25 @@ watch(step, (s) => {
       </button>
     </nav>
 
-    <div class="grid items-start gap-4" :class="rl ? '' : 'xl:grid-cols-2'">
+    <div class="grid items-start gap-4" :class="rl || crossSectional ? '' : 'xl:grid-cols-2'">
       <div class="flex min-w-0 flex-col gap-3">
         <Panel v-if="step === 1" title="Акции для обучения" data-testid="wizard-panel-1">
           <div class="space-y-3">
-            <p class="text-sm font-medium">Выбрано {{ lab.tickers.length }}</p>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="text-sm font-medium">Выбрано {{ lab.tickers.length }}</p>
+              <Button v-if="crossSectional" type="button" size="sm" variant="outline" :disabled="importingTickers" @click="lab.tickers = [...CROSS_SECTIONAL_MOEX_TICKERS]">
+                Набор MOEX · {{ CROSS_SECTIONAL_MOEX_TICKERS.length }} акции
+              </Button>
+            </div>
             <TickerPicker
               v-model="lab.tickers"
               :auto-defaults="false"
+              :max="crossSectional ? CROSS_SECTIONAL_MAX_TICKERS : 0"
+              :enable-fetch="!crossSectional"
               :lookback-days="Number(lab.lookbackDays) || 1500"
               :interval="10"
               label="Список обучения"
-              hint="Выберите акции для исследования. Минимум зависит от алгоритма."
+              :hint="crossSectional ? 'Для основной модели выберите 15–30 разных акций MOEX.' : 'Выберите акции для исследования. Минимум зависит от алгоритма.'"
             />
             <p v-if="importingTickers" class="text-xs text-muted-foreground" role="status">Загружаем список…</p>
             <p v-if="screenError" class="text-xs text-destructive" role="alert">{{ screenError }}</p>
@@ -412,14 +434,14 @@ watch(step, (s) => {
                   <Button type="button" size="sm" :disabled="screenBusy" data-testid="lab-moex-screen" @click="runMoexScreen">
                     <RefreshCw class="h-3.5 w-3.5" /> {{ screenBusy ? "Обновляем…" : "Подобрать на MOEX" }}
                   </Button>
-                  <Button v-if="screenRows.length" type="button" size="sm" variant="outline" @click="lab.tickers = screenRows.map((row) => row.ticker)">
+                  <Button v-if="screenRows.length" type="button" size="sm" variant="outline" @click="chooseScreened">
                     Выбрать все из таблицы
                   </Button>
                 </div>
                 <p v-if="screenMessage" class="text-xs text-muted-foreground" role="status">{{ screenMessage }}</p>
                 <DataTable v-if="screenTable.length" class="max-h-64" :columns="screenCols" :rows="screenTable" dense data-testid="lab-screen-table">
                   <template #cell-pick="{ row, value }">
-                    <input type="checkbox" :checked="value === true" :aria-label="`Выбрать ${row.ticker}`" @change="toggleScreenTicker(String(row.ticker))" />
+                    <input type="checkbox" :checked="value === true" :disabled="crossSectional && value !== true && lab.tickers.length >= CROSS_SECTIONAL_MAX_TICKERS" :aria-label="`Выбрать ${row.ticker}`" @change="toggleScreenTicker(String(row.ticker))" />
                   </template>
                 </DataTable>
               </div>
@@ -430,32 +452,45 @@ watch(step, (s) => {
 
         <Panel v-else-if="step === 2" title="Алгоритм обучения" data-testid="wizard-panel-2">
           <div class="space-y-3">
-            <fieldset class="grid gap-2 sm:grid-cols-3" data-testid="lab-algo">
+            <fieldset class="space-y-2" data-testid="lab-algo">
               <legend class="sr-only">Алгоритм обучения</legend>
-              <label
-                v-for="option in algoOptions"
-                :key="option.id"
-                class="flex min-w-0 cursor-pointer items-start gap-2 rounded-md border p-3"
-                :class="labAlgo === option.id ? 'border-primary/50 bg-primary/10' : 'border-border'"
-              >
-                <input type="radio" name="lab-algorithm" :value="option.id" :checked="labAlgo === option.id" :aria-label="option.title" class="mt-1 shrink-0" @change="chooseAlgorithm(option.id)" />
+              <label class="flex cursor-pointer items-start gap-2 rounded-md border p-3" :class="crossSectional ? 'border-primary/50 bg-primary/10' : 'border-border'">
+                <input type="radio" name="lab-algorithm" value="cross_sectional" :checked="crossSectional" class="mt-1 shrink-0" aria-label="Кросс-секционная модель" @change="chooseAlgorithm('cross_sectional')" />
                 <span>
-                  <span class="block text-sm font-medium">{{ option.title }}</span>
-                  <span class="block text-xs text-muted-foreground">{{ option.description }}</span>
+                  <span class="block text-sm font-medium">{{ algoOptions[0].title }}</span>
+                  <span class="block text-xs text-muted-foreground">{{ algoOptions[0].description }}</span>
                 </span>
               </label>
+              <details class="rounded-md border border-border px-3 py-2" :open="researchOpen" @toggle="researchOpen = ($event.currentTarget as HTMLDetailsElement).open">
+                <summary class="cursor-pointer text-xs font-medium">Исследовательские алгоритмы</summary>
+                <div class="mt-2 grid gap-2 sm:grid-cols-3">
+                  <label v-for="option in algoOptions.slice(1)" :key="option.id" class="flex min-w-0 cursor-pointer items-start gap-2 rounded-md border p-3" :class="labAlgo === option.id ? 'border-primary/50 bg-primary/10' : 'border-border'">
+                    <input type="radio" name="lab-algorithm" :value="option.id" :checked="labAlgo === option.id" :aria-label="option.title" class="mt-1 shrink-0" @change="chooseAlgorithm(option.id)" />
+                    <span>
+                      <span class="block text-sm font-medium">{{ option.title }}</span>
+                      <span class="block text-xs text-muted-foreground">{{ option.description }}</span>
+                    </span>
+                  </label>
+                </div>
+              </details>
             </fieldset>
             <RouterLink :to="{ name: 'training-algorithms' }" class="inline-block text-xs text-primary hover:underline">
               Расширения SDK и параметры алгоритмов
             </RouterLink>
-            <p v-if="!enoughTickers" class="text-xs text-destructive" role="alert">
+            <p v-if="crossSectional && crossUniverseError" class="text-xs text-destructive" role="alert">
+              {{ crossUniverseError }} <button type="button" class="text-primary underline" @click="goToStep(1)">Выбрать акции</button>
+            </p>
+            <p v-else-if="!crossSectional && !enoughTickers" class="text-xs text-destructive" role="alert">
               {{ algoName }} требует {{ minTickers === 1 ? "хотя бы одну акцию" : "хотя бы две акции" }}.
               <button type="button" class="text-primary underline" @click="goToStep(1)">Выбрать акции</button>
             </p>
+            <Button v-if="crossSectional && crossUniverseError" type="button" size="sm" variant="outline" :disabled="importingTickers" @click="lab.tickers = [...CROSS_SECTIONAL_MOEX_TICKERS]">
+              Набор MOEX · {{ CROSS_SECTIONAL_MOEX_TICKERS.length }} акции
+            </Button>
             <Button v-if="note" type="button" size="sm" variant="outline" @click="lab.tickers = [...NOTE_TORCH_5]">
               Стандартный набор NoteTorch
             </Button>
-            <details v-if="!rl" class="rounded-md border border-border px-3 py-2" :open="windowError ? true : undefined">
+            <details v-if="alpha || note" class="rounded-md border border-border px-3 py-2" :open="windowError ? true : undefined">
               <summary class="cursor-pointer text-xs font-medium">Настройки окна · {{ lab.holdoutMonths }} мес. теста</summary>
               <div class="mt-3 space-y-3">
                 <div class="grid grid-cols-2 gap-3">
@@ -485,11 +520,11 @@ watch(step, (s) => {
                 </Button>
               </div>
             </details>
-            <p v-else class="text-xs text-muted-foreground">Параметры агентов и торговых издержек доступны на шаге обучения.</p>
+            <p v-else-if="rl" class="text-xs text-muted-foreground">Параметры агентов и торговых издержек доступны на шаге обучения.</p>
           </div>
         </Panel>
 
-        <Panel v-else-if="step === 3 && !rl" :title="`Обучение · ${algoName}`" data-testid="wizard-panel-3">
+        <Panel v-else-if="step === 3 && (alpha || note)" :title="`Обучение · ${algoName}`" data-testid="wizard-panel-3">
           <div class="space-y-3">
             <p class="break-words text-sm">{{ lab.tickers.join(", ") || "Бумаги не выбраны" }}</p>
             <p v-if="!enoughTickers" class="text-xs text-muted-foreground">
@@ -514,6 +549,10 @@ watch(step, (s) => {
           </div>
         </Panel>
 
+        <Panel v-if="crossSectional && step === 3" :title="`Обучение · ${algoName}`" data-testid="wizard-panel-3">
+          <p class="mb-3 break-words text-sm">{{ crossSectionalTickers(lab.tickers).join(", ") || "Акции не выбраны" }}</p>
+          <LabCrossSectionalTraining :tickers="lab.tickers" @pick-tickers="goToStep(1)" />
+        </Panel>
         <div v-if="rl && step === 3" data-testid="wizard-panel-3">
           <RlLabStages mode="train" :tickers="lab.tickers" />
         </div>
@@ -526,6 +565,9 @@ watch(step, (s) => {
         </div>
         <div v-if="rl && step === 4" data-testid="wizard-panel-4">
           <RlLabStages mode="simulation" :tickers="lab.tickers" />
+        </div>
+        <div v-if="crossSectional && step === 4" data-testid="wizard-panel-4">
+          <LabCrossSectionalReport :tickers="lab.tickers" @train="goToStep(3)" />
         </div>
         <Panel v-if="step === 5" title="Торговля" data-testid="wizard-panel-5">
           <div class="space-y-4">
@@ -552,10 +594,12 @@ watch(step, (s) => {
               </RouterLink>
               <div v-else class="rounded-md border border-border p-3">
                 <Button type="button" size="sm" variant="outline" disabled data-testid="lab-trade-auto">Автоматическая торговля</Button>
-                <p class="mt-1 text-xs text-muted-foreground">Сначала сохраните выбранные акции в терминал.</p>
+                <p class="mt-1 text-xs text-muted-foreground">
+                  {{ crossSectional ? "Кросс-секционная модель доступна для обучения и симуляции. В терминал передаётся список акций для ручной торговли." : "Сначала сохраните выбранные акции в терминал." }}
+                </p>
               </div>
             </div>
-            <p v-if="!alpha" class="text-xs text-muted-foreground">В терминал переносится список акций. {{ algoName }} используется здесь для исследования.</p>
+            <p v-if="!alpha && !crossSectional" class="text-xs text-muted-foreground">В терминал переносится список акций. {{ algoName }} используется здесь для исследования.</p>
           </div>
         </Panel>
 
@@ -572,7 +616,7 @@ watch(step, (s) => {
         <p v-else-if="jobs.running" class="text-xs text-muted-foreground" role="status">Дождитесь завершения текущей задачи, чтобы запустить обучение.</p>
       </div>
 
-      <div v-if="!rl" class="flex min-w-0 flex-col gap-3">
+      <div v-if="alpha || note" class="flex min-w-0 flex-col gap-3">
         <template v-if="alpha">
           <Panel title="Качество LightGBM">
             <div class="grid grid-cols-2 gap-2 sm:grid-cols-3" data-testid="lab-metrics">

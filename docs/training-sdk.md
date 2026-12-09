@@ -5,6 +5,7 @@
 | Каталог | Назначение |
 | --- | --- |
 | `traider/sdk/` | Контракт обучения, реестр, CLI и адаптеры штатных алгоритмов |
+| `traider/models/cross_sectional/` | Признаки, PyTorch-модель и портфельный тест для 15–30 акций |
 | `traider/models/note/` | Устанавливаемая архитектура, признаки, обучение и профиль NoteTorch |
 | `traider/alpha/`, `traider/rl/` | Реализации обучения и проверки Alpha и RL |
 | `apps/web/src/` | Интерфейс, общий клиент API и состояние задач |
@@ -33,6 +34,8 @@ print(result.to_dict())
 ```
 
 Команда `traider-train list` показывает реестр. Для запуска используется `traider-train run <algorithm_id> --config config.json --data-dir data --checkpoint-dir checkpoints --artifact-dir logs/research/run-01`. Эквивалентная команда начинается с `python -m traider.sdk`. Для CLI и веб-задач `sdk-result.json` сохраняет `algorithm_id`, `ok` и `payload`. Существующие CLI-команды Rank Alpha, nested walk-forward и RL sweep используют те же адаптеры. В Лаборатории команда «Обучить LightGBM» запускает обучение и walk-forward последовательно внутри одной серверной задачи. Задача продолжает работу при закрытии вкладки.
+
+Основной сценарий `train_cross_sectional` доступен как штатный алгоритм в `train_sdk`. Для CLI-среды установите `traider[cross-sectional]`; в контейнере API PyTorch уже установлен. Готовая конфигурация указывает 22 акции и конец данных. [Воспроизводимый годовой прогон](reports/2026-12-09-cross-sectional-moex.md)
 
 ## Подключение алгоритма
 

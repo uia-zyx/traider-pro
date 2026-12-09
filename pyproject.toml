@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "traider"
 version = "0.4.0"
-description = "MOEX alpha (LightGBM) → portfolio backtest / execution"
+description = "MOEX portfolio research, backtesting and execution"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -20,6 +20,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cross-sectional = [
+  "torch>=2.3.0",
+]
 alpha = [
   "optuna>=3.6.0",
 ]

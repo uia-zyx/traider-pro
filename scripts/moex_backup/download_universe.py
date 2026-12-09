@@ -54,12 +54,17 @@ def fetch_candles(
     session: requests.Session,
     *,
     board: str | None = None,
+    scheme: str = "https",
+    max_pages: int = 1000,
 ) -> pd.DataFrame:
-    market = f"{ISS_SHARES}/boards/{board}" if board else ISS_SHARES
+    if scheme not in {"https", "http"}:
+        raise ValueError(f"unsupported ISS scheme: {scheme}")
+    base = ISS_SHARES.replace("https://", f"{scheme}://", 1)
+    market = f"{base}/boards/{board}" if board else base
     url = f"{market}/securities/{security}/candles.json"
     rows: list[dict] = []
     start = 0
-    while True:
+    for _ in range(max_pages):
         r = session.get(
             url,
             params={
@@ -83,6 +88,8 @@ def fetch_candles(
             break
         start += len(data)
         time.sleep(PAGE_SLEEP)
+    else:
+        raise ValueError(f"{security} ISS pagination exceeded {max_pages} pages")
 
     if not rows:
         return pd.DataFrame()

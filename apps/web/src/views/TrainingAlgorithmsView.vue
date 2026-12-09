@@ -8,12 +8,14 @@ import Stat from "@/components/desk/Stat.vue"
 import Badge from "@/components/ui/Badge.vue"
 import Button from "@/components/ui/Button.vue"
 import { request, type Job } from "@/lib/api"
+import { CROSS_SECTIONAL_ALGORITHM } from "@/lib/crossSectional"
 import { num, pct, tone } from "@/lib/format"
 import { jobStatusLabel } from "@/lib/jobPresentation"
 import { useJobsStore } from "@/stores/jobs"
 
 type Algorithm = { id: string; title: string; builtin: boolean }
 const builtinLinks: Record<string, { to: string; description: string }> = {
+  [CROSS_SECTIONAL_ALGORITHM]: { to: "/lab?algo=cross_sectional&step=1", description: "Выберите 15–30 акций и проверьте модель на отложенных данных." },
   train_alpha_rank: { to: "/lab?algo=alpha&step=3", description: "Обучите LightGBM ранжировать бумаги и проверьте качество на новых периодах." },
   nested_wf_rank: { to: "/lab?algo=alpha&step=3", description: "Запустите «Только walk-forward» для проверки LightGBM на последовательных тестовых периодах." },
   train_note_torch: { to: "/lab?algo=note_torch&step=3", description: "Обучите торговую политику и откройте отчёт на отложенных данных." },
@@ -33,8 +35,8 @@ const resultError = ref("")
 const report = shallowRef<Record<string, unknown> | null>(null)
 const dateFormatter = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Moscow" })
 const sdkJobTypes = ["train_sdk"] as const
-const builtins = computed(() => algorithms.value.filter((algorithm) => algorithm.builtin))
-const plugins = computed(() => algorithms.value.filter((algorithm) => !algorithm.builtin))
+const builtins = computed(() => algorithms.value.filter((algorithm) => algorithm.builtin || algorithm.id === CROSS_SECTIONAL_ALGORITHM))
+const plugins = computed(() => algorithms.value.filter((algorithm) => !algorithm.builtin && algorithm.id !== CROSS_SECTIONAL_ALGORITHM))
 const activeAlgorithm = computed(() => plugins.value.find((plugin) => plugin.id === activeAlgorithmId.value))
 const runs = computed(() => jobs.jobs.filter((job) => job.type === "train_sdk"))
 const activeRun = computed(() => runs.value.find((job) => job.id === activeRunId.value) ?? runs.value[0])

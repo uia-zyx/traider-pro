@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 from traider.data.runtime_state import LIQUID_UNIVERSE, SPECULATE_UNIVERSE, state_path
-from traider.sdk.application import BUILTIN_IDS, enabled_plugins
+from traider.sdk.application import LEGACY_JOB_IDS, sdk_job_allowed
 
 NOTE_EXPERIMENT = Path("experiments/study_note_torch_5")
 
@@ -60,15 +60,15 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
         cfg = {**cfg, "tickers": tickers}
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    if job.type in BUILTIN_IDS or job.type == "train_sdk":
+    if job.type in LEGACY_JOB_IDS or job.type == "train_sdk":
         algorithm_id = job.type
         params = dict(cfg)
         if job.type == "train_sdk":
             algorithm_id = cfg.get("algorithm_id")
             params = cfg.get("parameters", {})
-            if not isinstance(algorithm_id, str) or algorithm_id in BUILTIN_IDS or not isinstance(params, dict):
+            if not isinstance(algorithm_id, str) or algorithm_id in LEGACY_JOB_IDS or not isinstance(params, dict):
                 raise ValueError("Укажите ID установленного алгоритма и объект параметров")
-            if algorithm_id not in enabled_plugins():
+            if not sdk_job_allowed(algorithm_id):
                 raise ValueError(f"Алгоритм SDK не подключён: {algorithm_id}")
         elif job.type == "nested_wf_rank":
             params["out"] = str(job_dir / "latest.json")

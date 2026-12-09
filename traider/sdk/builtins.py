@@ -184,9 +184,26 @@ def _train_note_torch(context: TrainingContext) -> dict[str, Any]:
     return {"ok": True, **run_training(cfg)}
 
 
+CROSS_SECTIONAL_ID = "train_cross_sectional"
+
+
+def _train_cross_sectional(context: TrainingContext) -> dict[str, Any]:
+    from traider.models.cross_sectional.training import train_cross_sectional
+
+    cfg = context.config
+    end = cfg.get("end")
+    if end is not None and (not isinstance(end, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", end)):
+        raise ValueError("Укажите конец истории в формате YYYY-MM-DD")
+    return train_cross_sectional(
+        _symbols(cfg.get("tickers")), context.data_dir, context.artifact_dir,
+        epochs=cfg.get("epochs", 24), end=end,
+    )
+
+
 def builtin_algorithms() -> tuple[TrainingAlgorithm, ...]:
     """Return the standard algorithms without importing optional training dependencies."""
     return (
+        _BuiltinAlgorithm(CROSS_SECTIONAL_ID, "Кросс-секционная модель", _train_cross_sectional),
         _BuiltinAlgorithm("train_alpha_rank", "Rank Alpha", _train_alpha_rank),
         _BuiltinAlgorithm("nested_wf_rank", "Nested Walk-Forward Rank", _nested_wf_rank),
         _BuiltinAlgorithm("train_rl_sweep", "RL Sweep", _train_rl_sweep),
