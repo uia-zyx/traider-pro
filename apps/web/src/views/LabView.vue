@@ -922,9 +922,9 @@ watch(step, (s) => {
               {{ num(noteResult.holdout.n_days, 0) }} торговых дней · Sharpe валидации {{ num(noteResult.best_val?.sharpe) }}
               · порог уверенности {{ num(noteResult.best_val?.conf_thresh) }} · проверка сигнала каждые {{ num(noteResult.best_val?.sticky_every, 0) }} баров
             </p>
-            <YearTarget :metrics="noteResult.holdout.trailing_year" />
             <p v-else class="mt-3 text-xs text-muted-foreground">Для этого отчёта протокол оценки не записан.</p>
             <p v-if="noteTarget" class="mt-2 text-xs font-medium">{{ noteTarget }}</p>
+            <YearTarget :metrics="noteResult.holdout.trailing_year" />
           </template>
           <p v-else-if="noteResultError" class="text-xs text-destructive" role="alert">{{ noteResultError }}</p>
           <p v-else class="text-sm text-muted-foreground">{{ noteLoading ? "Загружаем отчёт…" : "Завершённых прогонов пока нет." }}</p>
