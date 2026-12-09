@@ -42,6 +42,9 @@ def test_single_shared_portfolio_model_and_chronological_report(monkeypatch, tmp
     assert protocol["training_label_final_session"] < protocol["validation_start"]
     assert protocol["validation_end"] < protocol["holdout_start"]
     assert protocol["holdout_policy_evaluations"] == 1
+    assert protocol["gamma"] == 0.60
+    assert protocol["downside_penalty"] == 0.50
+    assert protocol["exposure_penalty_pct_points"] == 0.10
     assert protocol["ticker_checkpoints"] == 0
     assert len(report["validation"]["windows"]) == 3
     assert set(report["asset_coverage"]) == set(tickers)
@@ -50,3 +53,22 @@ def test_single_shared_portfolio_model_and_chronological_report(monkeypatch, tmp
     checkpoint = torch.load(report["checkpoint"], weights_only=True)
     assert checkpoint["network_config"]["inputs"] == 3 * len(RL_FEATURE_NAMES) + 2 * len(rl.ACTION_NAMES)
     assert checkpoint["tickers"] == tickers
+
+
+def test_exposure_penalty_favors_cash_when_q_advantage_is_small():
+    panel = _panel(days=12, assets=6)
+    factors, raw = rl._portfolios(panel)
+
+    class NearlyEqualQ(torch.nn.Module):
+        def forward(self, inputs):
+            q = torch.zeros((len(inputs), 1))
+            q[1:] = 0.03
+            return q
+
+    model = NearlyEqualQ()
+    states = np.nan_to_num(raw).astype(np.float32)
+    _, exposure_v1, actions_v1 = rl._policy(model, states, factors, exposure_penalty=0.0)
+    _, exposure_v2, actions_v2 = rl._policy(model, states, factors)
+    assert np.count_nonzero(exposure_v1) == len(actions_v1)
+    assert np.count_nonzero(exposure_v2) == 0
+    assert actions_v2 == [0] * len(actions_v2)

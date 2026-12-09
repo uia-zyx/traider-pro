@@ -16,12 +16,13 @@ from traider.eval.metrics import summarize_equity_path
 from traider.models.cross_sectional.dataset import DailyPanel, RL_FEATURE_NAMES, load_panel
 from traider.models.cross_sectional.portfolio import PortfolioConfig, PortfolioResult, simulate_portfolio
 
-MODEL_VERSION = 1
+MODEL_VERSION = 2
 SEED = 271
 STRIDE = 5
 WARMUP = 120
-GAMMA = 0.80
-DOWNSIDE_PENALTY = 0.25
+GAMMA = 0.60
+DOWNSIDE_PENALTY = 0.50
+EXPOSURE_PENALTY = 0.10
 ACTION_NAMES = ("cash", "defensive", "momentum", "breakout", "reversal", "money_flow")
 EXPOSURE = np.array([0.0, 0.45, 0.90, 0.85, 0.70, 0.75])
 N_ACTIONS = len(ACTION_NAMES)
@@ -113,7 +114,7 @@ def _simulate(
 def _transition_rewards(
     panel: DailyPanel, candidates: np.ndarray, decisions: np.ndarray, tickers: list[str],
 ) -> np.ndarray:
-    """Counterfactual open-to-open block P&L using the evaluation simulator."""
+    """Counterfactual open-to-open net log returns, in percentage points."""
     rewards = np.empty((len(decisions), N_ACTIONS, N_ACTIONS), dtype=np.float32)
     config = replace(BASE_CONFIG, reserve_exit_cost=False)
     block_length = 2 * STRIDE + 2
@@ -129,7 +130,7 @@ def _transition_rewards(
                 exposure[STRIDE] = EXPOSURE[action]
                 result = _simulate(panel, period, scores, exposure, tickers, config=config)
                 log_return = 100.0 * np.log(result.open_equity[-1] / result.open_equity[STRIDE + 1])
-                rewards[i, previous, action] = log_return - DOWNSIDE_PENALTY * max(0.0, -log_return)
+                rewards[i, previous, action] = log_return
     return rewards
 
 
@@ -144,7 +145,10 @@ def _q_inputs(states: np.ndarray) -> torch.Tensor:
     ), axis=-1))
 
 
-def _fit_q(states: np.ndarray, decisions: np.ndarray, rewards: np.ndarray, epochs: int) -> tuple[nn.Module, list[float]]:
+def _fit_q(
+    states: np.ndarray, decisions: np.ndarray, net_returns: np.ndarray, epochs: int, *,
+    gamma: float = GAMMA, downside_penalty: float = DOWNSIDE_PENALTY,
+) -> tuple[nn.Module, list[float]]:
     inputs = _q_inputs(states[decisions])
     future = _q_inputs(states[decisions + STRIDE])
     n_features = inputs.shape[-1]
@@ -156,7 +160,7 @@ def _fit_q(states: np.ndarray, decisions: np.ndarray, rewards: np.ndarray, epoch
         )
     optimiser = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.03)
     sampler = torch.Generator().manual_seed(SEED)
-    observed = torch.from_numpy(rewards)
+    observed = torch.from_numpy(net_returns - downside_penalty * np.maximum(0.0, -net_returns))
     flat = inputs.flatten(0, 2)
     losses: list[float] = []
     with torch.no_grad():
@@ -167,7 +171,7 @@ def _fit_q(states: np.ndarray, decisions: np.ndarray, rewards: np.ndarray, epoch
             if epoch:
                 continuation = model(future).squeeze(-1).amax(dim=-1)
                 next_values = continuation[:, None, :].expand_as(observed)
-            target = (observed + GAMMA * next_values).flatten()
+            target = (observed + gamma * next_values).flatten()
         total = 0.0
         for batch in torch.randperm(len(flat), generator=sampler).split(256):
             optimiser.zero_grad()
@@ -184,7 +188,7 @@ def _fit_q(states: np.ndarray, decisions: np.ndarray, rewards: np.ndarray, epoch
 
 @torch.inference_mode()
 def _policy(
-    model: nn.Module, states: np.ndarray, candidates: np.ndarray,
+    model: nn.Module, states: np.ndarray, candidates: np.ndarray, *, exposure_penalty: float = EXPOSURE_PENALTY,
 ) -> tuple[np.ndarray, np.ndarray, list[int]]:
     scores = np.full((len(states), candidates.shape[-1]), np.nan)
     exposure = np.zeros(len(states), dtype=np.float64)
@@ -193,7 +197,8 @@ def _policy(
     # The last close cannot be filled inside this evaluation period.
     for day in range(0, len(states) - 1, STRIDE):
         inputs = _q_inputs(states[day:day + 1])[0, previous]
-        values = model(inputs).squeeze(-1).numpy()
+        # Demand a higher expected advantage from taking more market exposure.
+        values = model(inputs).squeeze(-1).numpy() - exposure_penalty * EXPOSURE
         valid = np.isfinite(candidates[day]).any(axis=-1)
         valid[0] = True
         chosen = int(np.argmax(np.where(valid & np.isfinite(values), values, -np.inf)))
@@ -255,11 +260,11 @@ def train_portfolio_rl(
     decisions = np.arange(WARMUP + STRIDE, val - STRIDE - 1, 2, dtype=int)
     states, center, scale = _scale_states(raw_states, val)
     _log("контрфактические переходы", training_dates=len(decisions), actions=N_ACTIONS)
-    rewards = _transition_rewards(panel, candidates, decisions, tickers)
+    net_returns = _transition_rewards(panel, candidates, decisions, tickers)
     previous_threads = torch.get_num_threads()
     try:
         torch.set_num_threads(min(previous_threads, 2))
-        model, losses = _fit_q(states, decisions, rewards, epochs)
+        model, losses = _fit_q(states, decisions, net_returns, epochs)
     finally:
         torch.set_num_threads(previous_threads)
 
@@ -316,9 +321,10 @@ def train_portfolio_rl(
         "training_label_final_session": date_label(int(decisions[-1]) + STRIDE + 1),
         "validation_start": date_label(val), "validation_end": date_label(test - 1),
         "holdout_start": date_label(test), "holdout_end": date_label(-1),
-        "counterfactual_transition_count": int(rewards.size),
+        "counterfactual_transition_count": int(net_returns.size),
         "reward": "next_open_to_next_rebalance_open net log return with downside penalty",
         "gamma": GAMMA, "downside_penalty": DOWNSIDE_PENALTY,
+        "exposure_penalty_pct_points": EXPOSURE_PENALTY,
         "execution": "next_open", "calendar": "moex_weekdays", "sizing": "long_only_cash",
         "price_basis": "archived_or_moex_ohlcv_without_dividends",
         "portfolio": asdict(BASE_CONFIG), "selection": "fixed_architecture_and_final_epoch",
