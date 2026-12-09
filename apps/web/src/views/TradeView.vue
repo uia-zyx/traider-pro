@@ -101,7 +101,7 @@ const SIGNAL_TABS: SignalTab[] = [
     label: "Умная модель",
     short: "Умная",
     kind: "policy",
-    blurb: "Два шага: максимум дохода, затем защита депозита",
+    blurb: "Диагностика сигнала по закрытым свечам",
     modes: [
       {
         id: "note",
@@ -111,8 +111,8 @@ const SIGNAL_TABS: SignalTab[] = [
         topk: 2,
         use_meta_size: false,
         reb: 54,
-        summary: "Торгует по обученной политике на выбранном наборе бумаг.",
-        how: "Сначала обучите модель в Лаборатории. Checkpoint подхватится сам.",
+        summary: "Показывает снимок сигнала обученной политики.",
+        how: "Для просмотра нужен checkpoint с выбранным набором бумаг.",
       },
     ],
   },
@@ -147,12 +147,16 @@ const modeParams = reactive({
   reb: 54,
   use_meta_size: false,
 })
-const prefsTradeTickers = shallowRef<string[]>([])
+const prefsTradeTickers = shallowRef<string[] | null>(null)
+const prefsWatchTickers = shallowRef<string[] | null>(null)
+const prefsVirtualCash = ref<number | null>(null)
+const prefsLoaded = ref(false)
 const pickBusy = ref(false)
 const pickError = ref("")
 const pickTargets = shallowRef<TargetRow[]>([])
 const pickEquity = ref<number | null>(null)
 let pickTimer: number | undefined
+let picksRevision = 0
 let timer: number | undefined
 
 function isoDay(d: Date) {
@@ -213,7 +217,7 @@ const currentMode = computed(() => {
   const mid = modeBySignal[tab.id]
   return tab.modes.find((m) => m.id === mid) || tab.modes[0]
 })
-const isFrontier = computed(() => currentTab.value.kind !== "alpha")
+const isNote = computed(() => currentTab.value.kind !== "alpha")
 const connected = computed(() => Boolean(status.value?.connected))
 const effMode = computed(() => String(status.value?.trading_mode || mode.value))
 const autoRunning = computed(() => Boolean(auto.value?.running))
@@ -232,11 +236,13 @@ const phase = computed<Phase>(() => {
 })
 
 const tradeTickers = computed(() => {
-  if (prefsTradeTickers.value.length) return prefsTradeTickers.value
+  if (prefsTradeTickers.value !== null) return prefsTradeTickers.value
   const t = model.value?.tickers
   if (Array.isArray(t) && t.length >= 1) return t.map((x) => String(x).toUpperCase())
   return rl.settings.tickers.length ? rl.settings.tickers : ["SBER", "GAZP", "LKOH", "GMKN", "ROSN", "NVTK", "MTSS", "MAGN", "ALRS", "MOEX"]
 })
+const canUseTradeTickers = computed(() => tradeTickers.value.length >= 2)
+const tradeTickersError = "Выберите и сохраните не менее двух торговых бумаг в разделе «Вселенная»."
 
 function syncModeParamsFromPreset(m: ModeDef) {
   modeParams.topk = m.topk
@@ -293,8 +299,8 @@ function proposeBody() {
   const m = currentMode.value
   const autoLev = leverageMode.value === "auto"
   return {
-    model: isFrontier.value ? undefined : model.value ? String(model.value.path || model.value.id) : undefined,
-    tickers: tradeTickers.value.slice(0, 20),
+    model: isNote.value ? undefined : model.value ? String(model.value.path || model.value.id) : undefined,
+    tickers: tradeTickers.value,
     signal: signalId.value,
     weight_mode: m.weight_mode,
     topk: Math.max(1, Math.min(15, Number(modeParams.topk) || m.topk)),
@@ -317,9 +323,14 @@ const autoLevLabel = computed(() => {
 async function loadPlatformPrefs(opts?: { applySignal?: boolean }) {
   try {
     const p = await api.platformPrefs()
-    if (Array.isArray(p.trade_tickers) && p.trade_tickers.length) {
+    if (Array.isArray(p.trade_tickers)) {
       prefsTradeTickers.value = p.trade_tickers.map((x) => String(x).toUpperCase())
     }
+    if (Array.isArray(p.watch_tickers)) {
+      prefsWatchTickers.value = p.watch_tickers.map((x) => String(x).toUpperCase())
+    }
+    if (Number.isFinite(p.virtual_cash) && p.virtual_cash > 0) prefsVirtualCash.value = p.virtual_cash
+    prefsLoaded.value = true
     // Сигнал только при старте: иначе prefs/default «Факторы» сбрасывает клик «Нейросеть»
     if (
       opts?.applySignal &&
@@ -335,7 +346,17 @@ async function loadPlatformPrefs(opts?: { applySignal?: boolean }) {
 
 async function refreshPicks() {
   if (algo.value !== "model" || phase.value !== "work") return
-  if (!isFrontier.value && !model.value) {
+  const revision = ++picksRevision
+  const selection = tradeTickers.value
+  const signal = signalId.value
+  const current = () => revision === picksRevision && selection === tradeTickers.value && signal === signalId.value
+  if (!canUseTradeTickers.value) {
+    pickError.value = tradeTickersError
+    pickTargets.value = []
+    pickEquity.value = null
+    return
+  }
+  if (!isNote.value && !model.value) {
     pickError.value = "Для «Своя» выберите checkpoint в шапке"
     pickTargets.value = []
     return
@@ -343,7 +364,22 @@ async function refreshPicks() {
   pickBusy.value = true
   pickError.value = ""
   try {
+    if (isNote.value) {
+      const snap = await api.autoLiveScore({ tickers: selection, signal })
+      if (!current()) return
+      const rows = Array.isArray(snap.rows) ? snap.rows as Array<Record<string, unknown>> : []
+      pickTargets.value = rows.map((row) => ({
+        ticker: String(row.ticker ?? ""),
+        score: Number(row.score ?? 0),
+        weight: 0,
+        side: row.score === 1 ? "long" : row.score === -1 ? "short" : "flat",
+        price: toNum(row.close) ?? undefined,
+      }))
+      pickEquity.value = null
+      return
+    }
     const res = await api.autoLivePropose(proposeBody())
+    if (!current()) return
     const targets = Array.isArray(res.targets) ? res.targets : []
     pickTargets.value = targets.map((raw) => {
       const r = raw as Record<string, unknown>
@@ -365,10 +401,12 @@ async function refreshPicks() {
     })
     pickEquity.value = toNum(res.equity) ?? null
   } catch (e) {
-    pickError.value = e instanceof Error ? e.message : String(e)
-    pickTargets.value = []
+    if (current()) {
+      pickError.value = e instanceof Error ? e.message : String(e)
+      pickTargets.value = []
+    }
   } finally {
-    pickBusy.value = false
+    if (revision === picksRevision) pickBusy.value = false
   }
 }
 
@@ -420,7 +458,7 @@ async function refresh() {
     }
     // Не перетирать выбранную вкладку (Нейросеть→Факторы), пока авто не запущено
     if (
-      auto.value.running &&
+      auto.value.running && workTab.value === "auto" &&
       typeof auto.value.signal === "string" &&
       SIGNAL_TABS.some((t) => t.id === auto.value?.signal)
     ) {
@@ -452,7 +490,12 @@ function connect() {
   }
   confirm.value = null
   void guard(async () => {
-    await api.liveConnect({ trading_mode: mode.value, watch_tickers: tradeTickers.value.slice(0, 20) })
+    if (!prefsLoaded.value) await loadPlatformPrefs({ applySignal: false })
+    await api.liveConnect({
+      trading_mode: mode.value,
+      watch_tickers: prefsWatchTickers.value ?? undefined,
+      virtual_cash: mode.value === "virtual" ? prefsVirtualCash.value ?? undefined : undefined,
+    })
   })
 }
 
@@ -479,7 +522,7 @@ function pickSignal(id: SignalId) {
   const mode = tab?.modes.find((m) => m.id === modeId) || tab?.modes[0]
   if (mode) syncModeParamsFromPreset(mode)
   message.value = `${tab?.label || id} · ${mode?.title || modeId}`
-  void api.savePlatformPrefs({ default_signal: id }).catch(() => undefined)
+  if (id === "alpha") void api.savePlatformPrefs({ default_signal: id }).catch(() => undefined)
   scheduleRefreshPicks()
 }
 
@@ -492,6 +535,10 @@ function pickSignalMode(modeId: string) {
 }
 
 function toggleAuto() {
+  if (!autoRunning.value && (isNote.value || !canUseTradeTickers.value)) {
+    error.value = isNote.value ? "Для NoteTorch доступен снимок сигнала." : tradeTickersError
+    return
+  }
   if (!autoRunning.value && !dryRun.value && confirm.value !== "auto") {
     confirm.value = "auto"
     return
@@ -503,7 +550,7 @@ function toggleAuto() {
       message.value = "Авто остановлен"
       return
     }
-    if (!isFrontier.value && !model.value) throw new Error("Выберите alpha-модель")
+    if (!isNote.value && !model.value) throw new Error("Выберите alpha-модель")
     const body = proposeBody()
     await api.autoLiveStart({
       model: body.model,
@@ -513,6 +560,10 @@ function toggleAuto() {
       signal: signalId.value,
       auto_leverage: body.auto_leverage,
       leverage: body.leverage,
+      weight_mode: body.weight_mode,
+      topk: body.topk,
+      use_meta_size: body.use_meta_size,
+      rebalance_every: body.rebalance_every,
     })
     message.value = dryRun.value
       ? `Авто: ${currentTab.value.label} · ${currentMode.value.label} · ${autoLevLabel.value} (без заявок)`
@@ -522,7 +573,11 @@ function toggleAuto() {
 
 async function runAutoSim() {
   simError.value = ""
-  if (!isFrontier.value && !model.value) {
+  if (isNote.value || !canUseTradeTickers.value) {
+    simError.value = isNote.value ? "Историческая симуляция терминала доступна для Alpha." : tradeTickersError
+    return
+  }
+  if (!isNote.value && !model.value) {
     simError.value = "Для «Своя» выберите checkpoint в шапке"
     return
   }
@@ -541,7 +596,7 @@ async function runAutoSim() {
       date_from: simFrom.value,
       date_to: simTo.value,
       model: body.model,
-      tickers: tradeTickers.value.slice(0, 12),
+      tickers: tradeTickers.value,
       signal: signalId.value,
       cash: equity.value ?? 1_000_000,
       weight_mode: body.weight_mode,
@@ -595,11 +650,21 @@ watch(algo, (a) => {
 })
 
 watch(signalId, (id) => {
+  if (id === "note_torch") workTab.value = "desk"
   try {
     localStorage.setItem("traider_trade_signal", id)
     localStorage.setItem("traider_trade_signal_modes", JSON.stringify(modeBySignal))
   } catch {
     /* ignore */
+  }
+})
+
+watch(tradeTickers, () => {
+  pickTargets.value = []
+  if (canUseTradeTickers.value) scheduleRefreshPicks()
+  else {
+    void refreshPicks()
+    pickBusy.value = false
   }
 })
 
@@ -696,7 +761,7 @@ watch(
       </div>
 
       <label
-        v-if="algo === 'model' && !isFrontier"
+        v-if="algo === 'model' && !isNote"
         class="flex min-w-[14rem] max-w-md flex-1 flex-col text-[10px] uppercase text-muted-foreground"
       >
         Своя модель
@@ -720,7 +785,7 @@ watch(
 
       <template v-if="phase === 'work'">
         <div
-          v-if="algo === 'model'"
+          v-if="algo === 'model' && !isNote"
           class="grid grid-cols-2 gap-1 rounded-md border border-border p-1"
         >
           <button
@@ -863,7 +928,7 @@ watch(
             class="ml-auto"
             size="sm"
             variant="ghost"
-            :disabled="pickBusy || (!isFrontier && !model)"
+            :disabled="pickBusy || !canUseTradeTickers || (!isNote && !model)"
             data-testid="trade-picks-refresh"
             @click="refreshPicks"
           >
@@ -872,7 +937,7 @@ watch(
           </Button>
         </div>
 
-        <div class="flex flex-wrap gap-1" data-testid="trade-signal-modes">
+        <div v-if="!isNote" class="flex flex-wrap gap-1" data-testid="trade-signal-modes">
           <button
             v-for="m in currentTab.modes"
             :key="m.id"
@@ -892,10 +957,18 @@ watch(
 
         <div data-testid="trade-picks">
           <p v-if="pickError" class="text-xs text-destructive">{{ pickError }}</p>
+          <p v-else-if="!canUseTradeTickers" class="text-xs text-muted-foreground">{{ tradeTickersError }}</p>
           <p v-else-if="pickBusy && !pickTargets.length" class="text-xs text-muted-foreground">Считаем…</p>
 
+          <ul v-if="isNote && pickTargets.length" class="divide-y divide-border" data-testid="trade-note-signals">
+            <li v-for="row in pickTargets" :key="row.ticker" class="flex items-center justify-between gap-3 py-1 text-sm">
+              <span class="font-medium">{{ row.ticker }}</span>
+              <span>{{ row.side === 'long' ? 'Лонг' : row.side === 'short' ? 'Шорт' : 'Вне позиции' }}</span>
+              <span class="text-muted-foreground">{{ num(row.price ?? null, 2) }}</span>
+            </li>
+          </ul>
           <div
-            v-if="modeIsTopk && (longPicks.length || shortPicks.length)"
+            v-else-if="!isNote && modeIsTopk && (longPicks.length || shortPicks.length)"
             class="grid gap-2 md:grid-cols-2"
           >
             <div class="overflow-hidden rounded-md border border-border">
@@ -932,7 +1005,7 @@ watch(
             </div>
           </div>
 
-          <div v-else-if="(modeIsZ || modeIsFinRlx) && weightedPicks.length" class="overflow-hidden rounded-md border border-border">
+          <div v-else-if="!isNote && (modeIsZ || modeIsFinRlx) && weightedPicks.length" class="overflow-hidden rounded-md border border-border">
             <button
               v-for="r in weightedPicks"
               :key="'W' + r.ticker"
@@ -967,7 +1040,10 @@ watch(
         <span class="text-sm text-muted-foreground">Новости</span>
       </div>
 
-      <div v-if="workTab === 'desk'" class="min-h-0 flex-1">
+      <p v-if="algo === 'model' && isNote" class="text-sm text-muted-foreground" data-testid="trade-note-diagnostics">
+        Диагностика NoteTorch по последней закрытой свече. Автоторговля и симуляция в терминале доступны для Alpha.
+      </p>
+      <div v-else-if="workTab === 'desk'" class="min-h-0 flex-1">
         <LiveTerminal
           :key="`${algo || 'model'}-${signalId}`"
           class="h-full min-h-[640px]"
@@ -986,7 +1062,7 @@ watch(
           <Button
             class="h-12 w-full text-base"
             :variant="autoRunning ? 'destructive' : 'default'"
-            :disabled="busy"
+            :disabled="busy || (!autoRunning && !canUseTradeTickers)"
             data-testid="trade-auto-toggle"
             @click="toggleAuto"
           >
@@ -1061,7 +1137,7 @@ watch(
             <Button
               class="w-full"
               variant="outline"
-              :disabled="simBusy"
+              :disabled="simBusy || !canUseTradeTickers"
               data-testid="trade-sim-run"
               @click="runAutoSim"
             >

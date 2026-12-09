@@ -45,6 +45,7 @@ export type LabQuality = {
   }
   charts: {
     fold_tags: string[]
+    fold_times?: number[]
     fold_sharpes: number[]
     fold_rets: number[]
     fold_ics: number[]

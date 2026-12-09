@@ -96,3 +96,31 @@ def test_long_only_allocation_does_not_open_shorts(weight_mode):
     )
     assert np.all(weights >= 0.0)
     assert np.any(weights > 0.0)
+
+
+def test_tied_cross_section_does_not_create_ranked_trades():
+    engine = PortfolioEngine(rank_mode=True, ignore_regime=True, equal_weight=True)
+    weights = engine.weights_from_scores(
+        np.full(4, 0.55), np.full(4, 0.01),
+        breadth_pos=0.5, median_short=0.0, max_rvol=1.0, mean_htf=0.0, mean_adx=0.25,
+    )
+    assert not np.any(weights)
+
+
+def test_no_trade_rerun_replaces_previous_trade_artifacts(tmp_path):
+    index = pd.date_range("2024-01-05 10:00", periods=10, freq="10min")
+    frames = {"A": _frame(index, np.full(10, 100_000.0))}
+    engine = PortfolioEngine(
+        enter_th=0.8, allow_short=False, equal_weight=True, ignore_regime=True, rank_mode=False,
+    )
+
+    def run(score):
+        return backtest_alpha_portfolio(
+            frames, {"A": np.full(10, score)}, tickers=["A"], engine=engine, out_dir=tmp_path
+        )
+
+    assert run(0.9)["n_trades"] == 1
+    assert len(pd.read_parquet(tmp_path / "trades.parquet")) == 1
+    assert run(0.5)["n_trades"] == 0
+    assert pd.read_parquet(tmp_path / "trades.parquet").empty
+    assert pd.read_csv(tmp_path / "trades.csv").empty

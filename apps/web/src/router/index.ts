@@ -7,7 +7,7 @@ const router = createRouter({
       path: "/",
       name: "home",
       component: () => import("@/views/HomeView.vue"),
-      meta: { title: "Стол", subtitle: "Обзор и обучение" },
+      meta: { title: "Обзор" },
     },
     {
       path: "/trade",
@@ -22,7 +22,7 @@ const router = createRouter({
       component: () => import("@/views/LabView.vue"),
       meta: {
         title: "Лаборатория",
-        subtitle: "Скрининг MOEX → обучение → торговля",
+        subtitle: "Отбор акций, обучение и отложенные тесты",
       },
     },
     {
@@ -55,6 +55,12 @@ const router = createRouter({
       name: "rl",
       component: () => import("@/views/RlView.vue"),
       meta: { title: "Обучение RL", subtitle: "Сравнение агентов и отложенный тест" },
+    },
+    {
+      path: "/training/algorithms",
+      name: "training-algorithms",
+      component: () => import("@/views/TrainingAlgorithmsView.vue"),
+      meta: { title: "Алгоритмы обучения" },
     },
     {
       path: "/compare",

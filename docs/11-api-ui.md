@@ -1,42 +1,18 @@
-# API + Web UI
+# HTTP API и UI
 
-Design: [2026-11-07-api-web-ui-design.md](superpowers/specs/2026-11-07-api-web-ui-design.md)
+Интерфейс использует API с тем же origin под `/api`. При штатном запуске nginx раздаёт собранный UI и проксирует запросы в FastAPI. [Быстрый старт](02-quickstart.md)
 
-## Запуск
+| Задача | Маршруты |
+| --- | --- |
+| Health и схема | `GET /api/health`, `GET /api/docs`, `GET /api/openapi.json` |
+| Обучение | `GET /api/training/algorithms` |
+| Задания | `POST /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/stop` |
+| Журнал и результаты | `GET /api/jobs/{id}/events` (SSE), `GET /api/jobs/{id}/result` |
+| Данные MOEX | `GET /api/data/tickers`, `GET /api/data/{ticker}/ohlc`, `POST /api/data/fetch` |
+| Публичные рынки | `GET /api/markets/providers`, `GET /api/markets/candles` |
+| Модели и симуляции | `GET /api/models`, `GET /api/sims`, `GET /api/models/rl/leaderboard` |
+| Статус торговли | `GET /api/live/status` |
 
-Нужен уже собранный образ `traider:latest` (без rebuild) и собранный UI (`apps/web/dist`).
+API хранит конфигурацию, журнал и результат в каталоге задачи под `API_JOBS_DIR`. При занятом слоте новой тяжёлой задаче возвращается HTTP 409. Идентификаторы моделей и указатели разрешаются внутри `CHECKPOINT_DIR`. Конфигурации портфеля загружаются из `configs/`, а выходы бэктеста привязаны к корневому каталогу журналов. Прямой вызов CLI поддерживает пользовательские пути.
 
-```bash
-# один раз (нужен npm/registry): собрать статику
-docker run --rm -v "%CD%/apps/web:/app" -w /app node:22-alpine sh -c "npm ci && npm run build"
-
-# рантайм без интернета: nginx раздаёт dist, /api проксируется на api
-docker compose -f docker-compose.web.yml up
-```
-
-| Сервис | URL |
-|--------|-----|
-| UI (офлайн к внешней сети) | http://localhost:38417 |
-| API напрямую | http://localhost:29173/api/health |
-
-UI ходит в API через same-origin `/api` (nginx) — Google Fonts и npm в рантайме не нужны.
-
-Entrypoint `scripts/api-entrypoint.sh` ставит FastAPI/uvicorn/optuna в существующий venv при первом старте (нужен доступ к PyPI один раз).
-
-## Эндпоинты
-
-- `GET /api/health`
-- `POST/GET /api/jobs`, `POST /api/jobs/{id}/stop`, `GET /api/jobs/{id}/events` (SSE)
-- `GET /api/data/tickers`, `GET /api/data/{ticker}/ohlc`, `POST /api/data/upload`, `POST /api/data/fetch`
-- `GET /api/models`, `GET/DELETE /api/models/by-id?id=...`, `GET /api/models/by-id/metrics?id=...`
-- `GET /api/live/status`, `POST /api/live/connect` → 501
-
-Jobs: один GPU subprocess (`traider train|eval`). Конфликт → HTTP 409.
-
-## UI
-
-Vue 3 + TS + Tailwind + glass-тема + lucide + lightweight-charts (бандл в `dist`).
-
-Страницы: Train, Sim, Models, Data, Live (template). Темы: `blue` / `dark` (glass).
-
-Офлайн: системные шрифты, без CDN; compose `ui` = `nginx:alpine` + `apps/web/dist`.
+Настройки подключения берутся из [.env.example](../.env.example). Для Compose задайте `LLM_API_KEY` в окружении или положите ключ в `configs/llm.key`. Схема OpenAPI перечисляет актуальные маршруты и типы запросов.

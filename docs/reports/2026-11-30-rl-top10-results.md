@@ -1,5 +1,7 @@
 # RL top-10 tickers — results
 
+> Исторический отчёт. Для текущих результатов и команд см. [индекс документации](../README.md).
+
 Date: 2026-11-30. Stamp: `20261130_040630`. Runtime: Docker only (`traider-rl-top10`).
 
 ## Target vs reality

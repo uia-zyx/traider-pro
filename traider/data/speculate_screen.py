@@ -1,7 +1,6 @@
 """Pick speculative MOEX names: TQBR board API filter → 1h/1d OHLC score."""
 from __future__ import annotations
 
-import json
 import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,7 +9,8 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-OUT_DEFAULT = Path("configs/universe_speculate.json")
+from traider.data.runtime_state import LIQUID_UNIVERSE, SPECULATE_UNIVERSE, state_path, write_json_atomic
+
 BarInterval = Literal["1h", "1d"]
 
 
@@ -19,7 +19,7 @@ def _data_roots(data_dir: str | Path) -> list[Path]:
     return [p for p in (root / "moex_universe_backup", root / "parquet", root / "cache", root) if p.exists()]
 
 
-_INTERVAL_SUFFIXES = ("_10M", "_1H", "_1D", "_60M", "_30M", "_10", "_60", "_30", "_1")
+_INTERVAL_SUFFIXES = ("_10M", "_1H", "_1D", "_60M", "_24M", "_10", "_60", "_24")
 
 
 def _load_ohlcv(path: Path, interval: BarInterval, *, max_rows: int = 4_000) -> pd.DataFrame | None:
@@ -70,7 +70,7 @@ def _local_tickers(data_dir: str | Path) -> list[str]:
 
 def _find_local_bar(data_dir: str | Path, ticker: str, interval: BarInterval) -> Path | None:
     t = ticker.upper()
-    want = ("_1H", "_60M", "_60") if interval == "1h" else ("_1D", "_1")
+    want = ("_1H", "_60M", "_60") if interval == "1h" else ("_1D", "_24M", "_24")
     fallback = ("_10M", "_10")
     hits: list[tuple[int, Path]] = []
     for root in _data_roots(data_dir):
@@ -116,13 +116,17 @@ def _fetch_remote_bars(ticker: str, interval: BarInterval, *, lookback_days: int
     return out.dropna(subset=["close"])
 
 
-def _score_frame(df: pd.DataFrame) -> dict[str, float] | None:
-    close = df["close"].astype(float)
-    vol = df["volume"].astype(float)
-    if len(close) < 80:
+def _score_frame(df: pd.DataFrame, *, min_bars: int = 80) -> dict[str, float] | None:
+    close = pd.to_numeric(df["close"], errors="coerce")
+    vol = pd.to_numeric(df["volume"], errors="coerce")
+    valid = np.isfinite(close) & (close > 0) & np.isfinite(vol) & (vol >= 0)
+    df = df.loc[valid]
+    close = close.loc[valid]
+    vol = vol.loc[valid]
+    if len(close) < max(40, min_bars):
         return None
     ret = close.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
-    if len(ret) < 40:
+    if len(ret) < 39:
         return None
 
     med_vol = float(vol.median()) if len(vol) else 0.0
@@ -137,7 +141,8 @@ def _score_frame(df: pd.DataFrame) -> dict[str, float] | None:
     mom_s = float(np.clip(0.55 * (mom_fast / 0.05) + 0.45 * (mom_slow / 0.12), 0.0, 1.8))
 
     if "high" in df.columns and "low" in df.columns:
-        rng = ((df["high"].astype(float) - df["low"].astype(float)) / close.replace(0, np.nan)).dropna()
+        rng = ((df["high"].astype(float) - df["low"].astype(float)) / close)
+        rng = rng[np.isfinite(rng) & (rng >= 0)]
         if len(rng) > 40:
             recent = float(rng.tail(12).median())
             base = float(rng.tail(80).median()) or 1e-6
@@ -187,17 +192,19 @@ def _board_prefilter(
             px = float(last) if last is not None else 0.0
         except (TypeError, ValueError):
             px = 0.0
-        if px < min_price:
+        if not math.isfinite(px) or px < min_price:
             continue
         try:
             val = float(row.get("valtoday") or 0.0)
         except (TypeError, ValueError):
             val = 0.0
-        if val < min_valtoday:
+        if not math.isfinite(val) or val < min_valtoday:
             continue
         try:
             chg = abs(float(row.get("chg_pct") or 0.0))
         except (TypeError, ValueError):
+            chg = 0.0
+        if not math.isfinite(chg):
             chg = 0.0
         # LASTTOPREVPRICE on MOEX is usually % change
         chg_s = float(np.clip(chg / 4.0, 0.0, 1.8))
@@ -210,6 +217,8 @@ def _board_prefilter(
             else:
                 day_rng = 0.0
         except (TypeError, ValueError):
+            day_rng = 0.0
+        if not math.isfinite(day_rng):
             day_rng = 0.0
         rng_s = float(np.clip(day_rng / 0.04, 0.0, 1.8))
         board_score = 0.40 * liq_s + 0.35 * chg_s + 0.25 * rng_s
@@ -276,7 +285,7 @@ def screen_speculate(
         if df is None and fetch_remote and not offline:
             df = _fetch_remote_bars(t, interval)
             source = "moex_api"
-        metrics = _score_frame(df) if df is not None and len(df) >= min_bars else None
+        metrics = _score_frame(df, min_bars=min_bars) if df is not None else None
         if metrics and metrics["median_volume"] < min_median_volume:
             continue
         if offline and (not metrics or float(df["close"].iloc[-1]) < min_price):
@@ -341,24 +350,13 @@ def build_and_save_speculate(
             "force_board": kwargs.get("force_board", False),
         },
     }
-    out = Path(out_json or OUT_DEFAULT)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    root = Path(data_dir)
+    out = Path(out_json) if out_json is not None else state_path(SPECULATE_UNIVERSE, data_dir=root)
+    write_json_atomic(out, payload)
     if also_liquid:
-        Path("configs/universe_liquid.json").write_text(
-            json.dumps(
-                {
-                    "tickers": tickers,
-                    "n": len(tickers),
-                    "styles": {t: "speculative" for t in tickers},
-                    "screen": rows,
-                    "source": "speculate_screen",
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        write_json_atomic(
+            state_path(LIQUID_UNIVERSE, data_dir=root),
+            {**payload, "source": "speculate_screen"},
         )
     payload["out"] = str(out)
     return payload

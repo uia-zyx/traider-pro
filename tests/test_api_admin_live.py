@@ -95,6 +95,16 @@ def test_live_virtual_connect_and_order(client: TestClient):
     assert get_live_session().connected is False
 
 
+def test_live_connect_preserves_watch_list_and_empty_selection(client: TestClient):
+    tickers = [f"TEST{i:02}" for i in range(23)]
+    body = {"trading_mode": "virtual", "virtual_cash": 123_456, "watch_tickers": tickers}
+    result = client.post("/api/live/connect", json=body)
+    assert result.status_code == 200 and result.json()["watch_tickers"] == tickers
+    assert result.json()["virtual"]["cash"] == 123_456
+    result = client.post("/api/live/connect", json={**body, "watch_tickers": []})
+    assert result.status_code == 200 and result.json()["watch_tickers"] == []
+
+
 def test_live_real_requires_token(client: TestClient):
     r = client.post("/api/live/connect", json={"trading_mode": "real"})
     assert r.status_code == 400

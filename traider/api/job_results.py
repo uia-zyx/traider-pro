@@ -36,6 +36,17 @@ def read_job_json(path: Path) -> dict:
 
 
 def collect_job_result(job_type: str, job_dir: Path) -> dict | None:
+    sdk_report = job_dir / "sdk-result.json"
+    if sdk_report.is_file():
+        envelope = read_job_json(sdk_report)
+        payload = envelope.get("payload")
+        algorithm_id = envelope.get("algorithm_id")
+        if not isinstance(payload, dict) or not isinstance(algorithm_id, str) or not isinstance(envelope.get("ok"), bool):
+            raise ValueError("Invalid training SDK result envelope")
+        result = {**payload, "ok": envelope["ok"], "training_algorithm": algorithm_id}
+        write_json(job_dir / "result.json", result)
+        return result
+
     artifact = {
         "nested_wf_rank": job_dir / "latest.json",
         "policy_benchmark": job_dir / "benchmark.json",

@@ -14,11 +14,37 @@ if TYPE_CHECKING:
     from traider.api.jobs import Job
 
 
+from traider.data.runtime_state import LIQUID_UNIVERSE, SPECULATE_UNIVERSE, state_path
+from traider.sdk.application import BUILTIN_IDS, enabled_plugins
+
+NOTE_EXPERIMENT = Path("experiments/study_note_torch_5")
+
+
+def _managed_path(raw: str, root: Path, field: str) -> Path:
+    """Resolve either a managed path from cwd or a relative artifact ID."""
+    anchor = root.absolute()
+    root = anchor.resolve()
+    value = Path(raw)
+    if ".." in value.parts:
+        raise ValueError(f"{field} должен находиться в {root.name}")
+    as_path = value.absolute()
+    path = (as_path if value.is_absolute() or as_path.is_relative_to(anchor) else root / value).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(f"{field} должен находиться в {root.name}")
+    return path
+
+
 def build_job_command(job: Job, job_dir: Path) -> list[str]:
     cfg_path = job_dir / "config.json"
     ckpt = Path(os.environ.get("CHECKPOINT_DIR", "checkpoints"))
     cfg = job.config
     cli = [sys.executable, "-m", "traider.cli"]
+    logs = Path(os.environ.get("LOG_DIR", "logs/traider")).parent
+
+    if job.type in ("train_alpha", "train_alpha_rank"):
+        for field in ("run_name", "rank_run_name", "optuna_run_name"):
+            if field in cfg and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", str(cfg[field])):
+                raise ValueError(f"Недопустимое имя запуска ({field})")
 
     if "tickers" in cfg:
         raw = cfg["tickers"]
@@ -34,12 +60,43 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
         cfg = {**cfg, "tickers": tickers}
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    if job.type in BUILTIN_IDS or job.type == "train_sdk":
+        algorithm_id = job.type
+        params = dict(cfg)
+        if job.type == "train_sdk":
+            algorithm_id = cfg.get("algorithm_id")
+            params = cfg.get("parameters", {})
+            if not isinstance(algorithm_id, str) or algorithm_id in BUILTIN_IDS or not isinstance(params, dict):
+                raise ValueError("Укажите ID установленного алгоритма и объект параметров")
+            if algorithm_id not in enabled_plugins():
+                raise ValueError(f"Алгоритм SDK не подключён: {algorithm_id}")
+        elif job.type == "nested_wf_rank":
+            params["out"] = str(job_dir / "latest.json")
+        elif job.type == "train_alpha_rank":
+            params["out_dir"] = str(ckpt / "alpha")
+        elif job.type == "train_rl_sweep":
+            if cfg.get("out_dir"):
+                params["out_dir"] = str(_managed_path(str(cfg["out_dir"]), ckpt, "out_dir"))
+        elif job.type == "train_note_torch":
+            configured = params.pop("experiment_dir", None)
+            if configured and Path(configured).resolve() != NOTE_EXPERIMENT.resolve():
+                raise ValueError("NoteTorch запускается из каталога проекта")
+
+        cfg_path.write_text(json.dumps(params, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return [
+            sys.executable, "-m", "traider.sdk", "run", algorithm_id,
+            "--config", str(cfg_path),
+            "--data-dir", os.environ.get("DATA_DIR", "data"),
+            "--checkpoint-dir", str(ckpt), "--artifact-dir", str(job_dir),
+        ]
+
     if job.type == "screen_speculate":
         cmd = [
             *cli,
             "screen-speculate",
             "--out",
-            str(Path("configs/universe_speculate.json")),
+            str(state_path(SPECULATE_UNIVERSE)),
+            "--preview-only",
             "--top-n",
             str(int(cfg.get("top_n") or 15)),
             "--min-median-volume",
@@ -49,7 +106,7 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
             "--interval",
             str(cfg.get("interval") or "1h"),
             "--min-valtoday",
-            str(float(cfg.get("min_valtoday") or 5_000_000)),
+            str(float(cfg.get("min_valtoday", 5_000_000))),
         ]
         if cfg.get("force_board"):
             cmd.append("--force-board")
@@ -59,7 +116,7 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
             *cli,
             "screen-universe",
             "--out",
-            str(Path("configs/universe_liquid.json")),
+            str(state_path(LIQUID_UNIVERSE)),
             "--max-names",
             str(int(cfg.get("max_names") or 40)),
             "--min-median-volume",
@@ -78,28 +135,6 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
         ]
         if cfg.get("optuna"):
             cmd += ["--optuna", "--n-trials", str(int(cfg.get("optuna_trials") or 40))]
-        return cmd
-    if job.type == "train_alpha_rank":
-        cmd = [
-            *cli,
-            "train-alpha-rank",
-            "-c",
-            str(cfg_path),
-            "--out-dir",
-            str(ckpt / "alpha"),
-        ]
-        if cfg.get("run_name"):
-            cmd += ["--run-name", str(cfg["run_name"])]
-        return cmd
-    if job.type == "nested_wf_rank":
-        cmd = [
-            *cli,
-            "nested-wf-rank",
-            "-c",
-            str(cfg_path),
-            "--out",
-            str(job_dir / "latest.json"),
-        ]
         return cmd
     if job.type == "policy_benchmark":
         tickers = cfg.get("tickers")
@@ -120,7 +155,8 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
             "--out", str(job_dir / "benchmark.json"), "--tickers", *tickers,
         ]
     if job.type == "backtest_alpha":
-        model = cfg.get("model") or str(ckpt / "alpha" / "alpha_v2.joblib")
+        model = _managed_path(str(cfg["model"]), ckpt, "model") if cfg.get("model") else ckpt / "alpha" / "alpha_v2.joblib"
+        portfolio = _managed_path(str(cfg["portfolio_config"]), Path("configs"), "portfolio_config") if cfg.get("portfolio_config") else Path("configs/portfolio.json")
         # Leave out_dir empty → e2e creates timestamped logs/sims/sim_*
         cmd = [
             *cli,
@@ -130,12 +166,12 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
             "--model",
             str(model),
             "--portfolio-config",
-            str(cfg.get("portfolio_config") or "configs/portfolio.json"),
+            str(portfolio),
             "--holdout-months",
             str(int(cfg.get("holdout_months", 6))),
         ]
         if cfg.get("out_dir"):
-            cmd += ["--out-dir", str(cfg["out_dir"])]
+            cmd += ["--out-dir", str(_managed_path(str(cfg["out_dir"]), logs, "out_dir"))]
         if cfg.get("sweep"):
             cmd += ["--sweep", "--tune-months", str(int(cfg.get("tune_months", 3)))]
         if cfg.get("leverage") is not None:
@@ -161,31 +197,14 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
         if cfg.get("agent"):
             cmd += ["--agent", str(cfg["agent"])]
         return cmd
-    if job.type == "train_rl_sweep":
-        cmd = [
-            *cli,
-            "train-rl-sweep",
-            "-c",
-            str(cfg_path),
-            "--out-dir",
-            str(cfg.get("out_dir") or (ckpt / "rl")),
-        ]
-        if cfg.get("n_models") is not None:
-            cmd += ["--n-models", str(int(cfg["n_models"]))]
-        if cfg.get("timesteps_scale") is not None:
-            cmd += ["--timesteps-scale", str(float(cfg["timesteps_scale"]))]
-        return cmd
     if job.type == "backtest_rl":
-        model = cfg.get("model") or str(ckpt / "rl" / "best.json")
+        model = _managed_path(str(cfg["model"]), ckpt, "model") if cfg.get("model") else ckpt / "rl" / "best.json"
         # best.json points to policy; allow direct zip path
-        model_path = Path(str(model))
-        if model_path.suffix == ".json" and model_path.exists():
-            try:
-                model = json.loads(model_path.read_text(encoding="utf-8")).get(
-                    "policy", model
-                )
-            except Exception:
-                pass
+        if model.suffix == ".json":
+            policy = json.loads(model.read_text(encoding="utf-8")).get("policy")
+            if not isinstance(policy, str) or not policy:
+                raise ValueError("Указатель RL не содержит обученной политики")
+            model = _managed_path(policy, ckpt, "policy")
         cmd = [
             *cli,
             "backtest-rl",
@@ -195,47 +214,6 @@ def build_job_command(job: Job, job_dir: Path) -> list[str]:
             str(model),
         ]
         if cfg.get("out_dir"):
-            cmd += ["--out-dir", str(cfg["out_dir"])]
+            cmd += ["--out-dir", str(_managed_path(str(cfg["out_dir"]), logs, "out_dir"))]
         return cmd
-    if job.type == "train_note_torch":
-        exp = Path(cfg.get("experiment_dir") or "experiments/study_note_torch_5")
-        run_py = exp / "run.py"
-        if not run_py.is_file():
-            raise FileNotFoundError(f"note torch runner missing: {run_py}")
-        # Merge study defaults with job overrides into cfg_path
-        base = {}
-        base_cfg = exp / "config.json"
-        if base_cfg.is_file():
-            try:
-                base = json.loads(base_cfg.read_text(encoding="utf-8"))
-            except Exception:
-                base = {}
-        merged = {**base, **cfg}
-        tickers = merged.get("tickers")
-        if not isinstance(tickers, list) or len(tickers) < 2:
-            raise ValueError("NoteTorch requires at least two selected tickers")
-        if cfg.get("smoke"):
-            # Fast path for CI / UI smoke
-            merged.setdefault("stage1", {})
-            merged.setdefault("stage2", {})
-            if isinstance(merged["stage1"], dict):
-                merged["stage1"] = {
-                    **merged["stage1"],
-                    "total_updates": int(cfg.get("smoke_updates") or 4),
-                }
-            if isinstance(merged["stage2"], dict):
-                merged["stage2"] = {
-                    **merged["stage2"],
-                    "total_updates": int(cfg.get("smoke_updates2") or 3),
-                }
-            merged["bc_epochs"] = int(cfg.get("smoke_bc_epochs") or 2)
-            merged["bc_batches"] = int(cfg.get("smoke_bc_batches") or 20)
-            merged["num_envs"] = int(cfg.get("smoke_envs") or 8)
-        merged["out_dir"] = str(job_dir / "note_torch")
-        merged.setdefault("data_dir", str(Path(os.environ.get("DATA_DIR", "data"))))
-        cfg_path.write_text(
-            json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        return [sys.executable, "-u", str(run_py), "--config", str(cfg_path)]
     raise ValueError(f"unknown job type: {job.type}")

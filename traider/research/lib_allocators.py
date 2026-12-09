@@ -8,28 +8,31 @@ from sklearn.covariance import LedoitWolf
 
 
 def _sanitize(w: np.ndarray, max_w: float) -> np.ndarray:
+    if not 0.0 <= max_w <= 1.0:
+        raise ValueError("max_w must be between zero and one")
     w = np.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0)
-    # long-short: keep sign, cap abs
-    abs_w = np.abs(w)
-    if abs_w.max() > 1e-12:
-        # scale to gross ~1 then cap
-        w = w / (abs_w.sum() + 1e-12)
-    w = np.clip(w, -max_w, max_w)
     gross = np.abs(w).sum()
     if gross > 1e-12:
         w = w / gross
-    return w.astype(np.float64)
+    # Residual capital remains unallocated when the active set cannot absorb it.
+    return np.clip(w, -max_w, max_w).astype(np.float64)
 
 
 def scores_to_signed_topk(scores: np.ndarray, k: int) -> np.ndarray:
-    n = len(scores)
-    k = max(1, min(k, n // 2 if n >= 2 else 1))
-    order = np.argsort(scores)
-    w = np.zeros(n, dtype=np.float64)
-    longs = order[-k:]
-    shorts = order[:k]
-    w[longs] = 1.0 / k
-    w[shorts] = -1.0 / k
+    valid = np.flatnonzero(np.isfinite(scores))
+    w = np.zeros(len(scores), dtype=np.float64)
+    if valid.size < 2:
+        return w
+    k = max(1, min(k, valid.size // 2))
+    center = np.median(scores[valid])
+    for sign in (-1, 1):
+        advantage = sign * (scores[valid] - center)
+        order = np.argsort(-advantage, kind="stable")
+        chosen = order[:k][advantage[order[:k]] > 0]
+        if order.size > k and advantage[order[k - 1]] == advantage[order[k]]:
+            chosen = chosen[advantage[chosen] > advantage[order[k]]]
+        if chosen.size:
+            w[valid[chosen]] = sign / chosen.size
     return w
 
 
@@ -43,9 +46,7 @@ def alloc_inv_vol(
     """Inverse-volatility weights on top-k long/short by score."""
     side = scores_to_signed_topk(scores, k)
     vol = np.nanstd(rets_window, axis=0)
-    vol = np.where(vol < 1e-8, 1e-8, vol)
-    raw = np.sign(side) / vol
-    raw = np.where(side == 0, 0.0, raw)
+    raw = np.divide(np.sign(side), vol, out=np.zeros_like(side), where=vol >= 1e-8)
     return _sanitize(raw, max_w)
 
 
@@ -61,14 +62,12 @@ def alloc_min_var(
     active = np.where(side != 0)[0]
     if len(active) < 2:
         return _sanitize(side, max_w)
-    X = rets_window[:, active]
-    X = np.nan_to_num(X, nan=0.0)
+    X = np.nan_to_num(rets_window[:, active], nan=0.0) * np.sign(side[active])
     try:
         cov = LedoitWolf().fit(X).covariance_
         ones = np.ones(len(active))
         inv = np.linalg.pinv(cov)
-        wv = inv @ ones
-        wv = wv / (wv.sum() + 1e-12)
+        wv = np.maximum(0.0, inv @ ones)
         w = np.zeros(len(scores))
         # apply sign of side
         w[active] = wv * np.sign(side[active])
@@ -90,20 +89,30 @@ def alloc_risk_parity(
     active = np.where(side != 0)[0]
     if len(active) < 2:
         return _sanitize(side, max_w)
-    X = np.nan_to_num(rets_window[:, active], nan=0.0)
+    X = np.nan_to_num(rets_window[:, active], nan=0.0) * np.sign(side[active])
     try:
         cov = LedoitWolf().fit(X).covariance_
     except Exception:
         cov = np.cov(X, rowvar=False)
         cov = np.atleast_2d(cov)
     n = len(active)
-    w = np.ones(n) / n
+    diag = np.maximum(np.diag(cov), 1e-12)
+    if not np.isfinite(cov).all():
+        return _sanitize(side, max_w)
+    # Positive risk-budget weights solve the quadratic minus a log barrier.
+    # Updating each coordinate keeps magnitudes positive even when correlations
+    # make a trial portfolio's marginal risk negative.
+    scale = float(diag.max())
+    cov = cov / scale
+    diag = diag / scale
+    np.fill_diagonal(cov, diag)
+    w = 1.0 / np.sqrt(diag * n)
     for _ in range(n_iter):
-        mrc = cov @ w
-        rc = w * mrc
-        target = rc.mean()
-        w = w * (target / (rc + 1e-12))
-        w = w / (w.sum() + 1e-12)
+        for i in range(n):
+            var = diag[i]
+            cross = float(cov[i] @ w - var * w[i])
+            discriminant = np.sqrt(cross * cross + 4.0 * var / n)
+            w[i] = (discriminant - cross) / (2.0 * var)
     out = np.zeros(len(scores))
     out[active] = w * np.sign(side[active])
     return _sanitize(out, max_w)

@@ -21,7 +21,7 @@
 
 ## Воспроизведение
 
-В каталоге данных требуются архивы `moex_universe_backup/parquet/{GAZP,LKOH,SBER}_10m.parquet` с колонками `begin, open, high, low, close, volume`. Для воспроизведения приведённых цифр используйте период 1 января 2023 года — 8 декабря 2026 года. На момент проверки у GAZP было 99 555 свечей, у LKOH и SBER по 99 537. В проекте есть скрипт загрузки архива `scripts/moex_backup/download_universe.py`.
+В каталоге данных требуются архивы `moex_universe_backup/parquet/{GAZP,LKOH,SBER}_10m.parquet` с колонками `begin, open, high, low, close, volume`. Для воспроизведения приведённых цифр используйте период 1 января 2023 года — 8 декабря 2026 года. На момент проверки у GAZP было 99 555 свечей, у LKOH и SBER по 99 537. Загрузить снимок с теми же датами и режимом торгов можно через [загрузчик MOEX](../07-data.md).
 
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m traider.research.policy_benchmark \

@@ -1,20 +1,28 @@
 """Speculate pipeline: screen MOEX → apply tickers → hand off to train/trade."""
 from __future__ import annotations
 
-import json
-import os
+import re
+import threading
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from traider.api.routers.prefs import load_prefs, save_prefs
+from traider.api.routers.prefs import load_prefs, update_prefs
+from traider.data.runtime_state import (
+    LIQUID_UNIVERSE,
+    SPECULATE_UNIVERSE,
+    data_root,
+    read_json_object,
+    resolve_state_path,
+    state_path,
+    write_json_atomic,
+)
 
 router = APIRouter(prefix="/pipeline", tags=["pipeline"])
-
-SPEC_PATH = Path("configs/universe_speculate.json")
-LIQUID_PATH = Path("configs/universe_liquid.json")
+_selection_lock = threading.Lock()
+_TICKER = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,31}")
 
 
 class ScreenBody(BaseModel):
@@ -32,39 +40,29 @@ class ApplyBody(BaseModel):
     also_watch: bool = False
     default_signal: str | None = Field(
         default=None,
-        description="alpha | note_torch — алгоритм для торговли после пайплайна",
+        description="Запрос клиента. Терминал сохраняет Alpha для исполнения сделок.",
     )
 
 
-def _normalize_signal(raw: str | None) -> str:
-    s = (raw or "alpha").strip().lower()
-    if s in {"note", "note_torch", "rl_note"}:
-        return "note_torch"
-    return "alpha"
-
-
-def _read_json(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+def _universe_info(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    tickers = payload.get("tickers") or []
+    return {"path": str(path) if path.is_file() else None, "n": len(tickers), "tickers": tickers}
 
 
 @router.get("/status")
 def pipeline_status() -> dict[str, Any]:
-    spec = _read_json(SPEC_PATH) or {}
+    spec_path = resolve_state_path(SPECULATE_UNIVERSE)
+    spec = read_json_object(spec_path)
+    liquid_path = resolve_state_path(LIQUID_UNIVERSE)
     prefs = load_prefs()
     return {
         "ok": True,
         "speculate": {
-            "path": str(SPEC_PATH) if SPEC_PATH.exists() else None,
-            "n": spec.get("n") or len(spec.get("tickers") or []),
-            "tickers": spec.get("tickers") or [],
+            **_universe_info(spec_path, spec),
             "screen": (spec.get("screen") or [])[:40],
             "params": spec.get("params"),
         },
+        "training_universe": _universe_info(liquid_path, read_json_object(liquid_path)),
         "trade_tickers": prefs.get("trade_tickers") or [],
         "default_signal": prefs.get("default_signal") or "alpha",
     }
@@ -74,11 +72,9 @@ def pipeline_status() -> dict[str, Any]:
 def pipeline_screen(body: ScreenBody) -> dict[str, Any]:
     from traider.data.speculate_screen import build_and_save_speculate
 
-    data_dir = Path(os.environ.get("DATA_DIR", "data"))
     try:
         payload = build_and_save_speculate(
-            data_dir,
-            SPEC_PATH,
+            data_root(),
             top_n=int(body.top_n),
             min_median_volume=float(body.min_median_volume),
             min_bars=int(body.min_bars),
@@ -86,46 +82,33 @@ def pipeline_screen(body: ScreenBody) -> dict[str, Any]:
             min_valtoday=float(body.min_valtoday),
             force_board=bool(body.force_board),
             fetch_remote=True,
-            also_liquid=True,
+            also_liquid=False,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)[:400]) from e
 
-    if body.apply and payload.get("tickers"):
-        prefs = load_prefs()
-        prefs["trade_tickers"] = [str(t).upper() for t in payload["tickers"]]
-        prefs["default_signal"] = _normalize_signal(prefs.get("default_signal"))
-        save_prefs(prefs)
+    applied = body.apply and len(payload["tickers"]) >= 2
+    if applied:
+        pipeline_apply(ApplyBody(tickers=payload["tickers"]))
 
-    return {"ok": True, **payload}
+    return {"ok": True, **payload, "applied": applied}
 
 
 @router.post("/apply")
 def pipeline_apply(body: ApplyBody) -> dict[str, Any]:
-    tickers = [str(t).upper().strip() for t in body.tickers if str(t).strip()]
-    # unique preserve order
-    seen: set[str] = set()
-    uniq: list[str] = []
-    for t in tickers:
-        if t not in seen:
-            seen.add(t)
-            uniq.append(t)
+    uniq = list(dict.fromkeys(t.strip().upper() for t in body.tickers if t.strip()))
     if len(uniq) < 2:
         raise HTTPException(status_code=400, detail="нужно ≥2 тикера")
+    if any(not _TICKER.fullmatch(ticker) for ticker in uniq):
+        raise HTTPException(status_code=400, detail="Некорректный тикер")
 
-    prefs = load_prefs()
-    prefs["trade_tickers"] = uniq
-    prefs["default_signal"] = _normalize_signal(body.default_signal or prefs.get("default_signal"))
+    patch: dict[str, Any] = {"trade_tickers": uniq}
     if body.also_watch:
-        prefs["watch_tickers"] = uniq[:12]
-    save_prefs(prefs)
+        patch["watch_tickers"] = uniq[:12]
 
-    # Keep liquid universe aligned for train jobs
-    screen = []
-    prev = _read_json(SPEC_PATH) or {}
-    by = {str(r.get("ticker")).upper(): r for r in (prev.get("screen") or []) if r.get("ticker")}
-    for t in uniq:
-        screen.append(by.get(t) or {"ticker": t, "score": None, "style": "speculative"})
+    prev = read_json_object(resolve_state_path(SPECULATE_UNIVERSE))
+    by = {str(r["ticker"]).upper(): r for r in (prev.get("screen") or []) if isinstance(r, dict) and r.get("ticker")}
+    screen = [by.get(t) or {"ticker": t, "score": None, "style": "speculative"} for t in uniq]
     payload = {
         "tickers": uniq,
         "n": len(uniq),
@@ -134,12 +117,9 @@ def pipeline_apply(body: ApplyBody) -> dict[str, Any]:
         "kind": "speculate",
         "source": "pipeline_apply",
     }
-    SPEC_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SPEC_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    LIQUID_PATH.write_text(
-        json.dumps({**payload, "source": "pipeline_apply"}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    with _selection_lock:
+        write_json_atomic(state_path(LIQUID_UNIVERSE), payload)
+        prefs = update_prefs(patch)
     return {
         "ok": True,
         "trade_tickers": uniq,

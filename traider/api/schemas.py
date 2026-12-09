@@ -17,6 +17,7 @@ JobType = Literal[
     "train_rl_sweep",
     "backtest_rl",
     "train_note_torch",
+    "train_sdk",
 ]
 
 

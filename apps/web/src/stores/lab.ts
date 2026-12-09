@@ -18,7 +18,6 @@ export const useLabStore = defineStore("lab", () => {
   const quality = shallowRef<LabQuality | null>(null)
   const selectedFold = ref<string | null>(null)
   const error = ref<string | null>(null)
-  let followup: { trainId: string; config: Record<string, unknown> } | null = null
 
   const busy = computed(() => Boolean(jobs.running))
   const readiness = computed(() => quality.value?.readiness)
@@ -96,18 +95,14 @@ export const useLabStore = defineStore("lab", () => {
 
   async function startPipeline() {
     if (busy.value || tickers.value.length < 2) return
-    const config = walkForwardConfig()
-    const train = await jobs.start("train_alpha_rank", {
-      tickers: config.tickers,
-      lookback_days: config.lookback_days,
-      holdout_months: config.holdout_months,
+    await jobs.start("train_alpha_rank", {
+      ...walkForwardConfig(),
       horizon: horizon.value,
       max_horizon: horizon.value,
       run_name: "alpha_rank_v3_vol",
       n_splits: 4,
-      universe_from_screen: false,
+      walk_forward: true,
     })
-    followup = { trainId: train.id, config }
   }
 
   async function startWalkForward() {
@@ -121,15 +116,6 @@ export const useLabStore = defineStore("lab", () => {
       if (!previousId || id === previousId) return
       const finished = jobs.jobs.find((job) => job.id === previousId)
       if (finished?.type !== "train_alpha_rank" && finished?.type !== "nested_wf_rank") return
-      const pending = followup?.trainId === previousId ? followup : null
-      if (pending) followup = null
-      if (pending && finished.status === "completed") {
-        try {
-          await jobs.start("nested_wf_rank", pending.config)
-        } catch {
-          // JobStrip reads the error from the shared job store.
-        }
-      }
       await loadQuality()
     },
   )

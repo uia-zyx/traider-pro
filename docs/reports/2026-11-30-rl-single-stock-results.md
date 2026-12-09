@@ -1,5 +1,7 @@
 # RL single-stock results — 2026-11-30
 
+> Исторический отчёт. Для текущих результатов и команд см. [индекс документации](../README.md).
+
 ## Summary
 
 Integrated **single-ticker RL** into `traider_pro` end-to-end (Docker-only runtime):

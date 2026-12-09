@@ -1,47 +1,19 @@
 # Данные
 
-## Источники
+`traider/data/moex.py` загружает свечи ISS и поддерживает локальные архивы Parquet. Интервал запрашивается явно. Архивы 10-минутных свечей лежат в `data/moex_universe_backup/parquet/{TICKER}_10m.parquet`. Поддерживаются файлы `_1h.parquet` и `_1d.parquet` для нативных интервалов ISS 60 и 24.
 
-1. **Backup parquet** — `data/moex_universe_backup/parquet/{TICKER}_10m.parquet` (если есть).
-2. Иначе **MOEX ISS** candles API (`traider/data/moex.py`).
+Минимальный набор полей свечи — `begin, open, high, low, close, volume`. Временные отметки MOEX читаются по московским сессиям. Рыночные проверки используют нескорректированные биржевые свечи. Для точного сравнения храните архив, границы периода и список инструментов вместе с конфигурацией.
 
-Интервал по умолчанию: **10 минут**. Lookback: `moex_lookback_days` (default 2 года).
+## Локальный архив
 
-## Фичи (`features.py`)
-
-На каждый бар строится матрица (T, 22): OHLCV, ATR/ADX/RSI, BB, Stoch, MACD, HTF trend, style entry/exhaustion.
-
-Стиль акции (`Style`) влияет на `entry_signal` (conservative / growth / cyclical / speculative).
-
-Относительные `feature_*` колонки кладутся в DataFrame для env.
-
-## Сплит
-
-`train | sim | val` (хронология):
-
-- **train** — основная история;
-- **sim** — сегмент перед val (не самый тихий хвост);
-- **val** — самый новый кусок.
-
-Длины: `sim_bars`, `val_bars` (default 3000).
-
-## Кэш
-
-```text
-data/portfolio_{TICKERS}_i{interval}_{tag}_n{N}/
-  train/{TICKER}.pkl
-  sim/{TICKER}.pkl
-  val/{TICKER}.pkl
-  _ready.flag
+```bash
+python -m scripts.moex_backup.download_universe \
+  --board TQBR --tickers GAZP,LKOH,SBER --intervals 10 \
+  --from 2023-01-01 --till 2026-12-08 --data-dir data
 ```
 
-`feature_cache_tag` в конфиге / JSON сбрасывает кэш при смене логики.
+Загрузчик обращается к публичному HTTPS ISS и пишет Parquet, SQLite и CSV-манифест. Существующий архив переиспользуется с выводом его фактических дат. Для независимого снимка укажите другой каталог. Чтобы заменить существующий архив запрошенными данными, передайте `--force`.
 
-```python
-trainer.prepare(force=True)  # пересобрать
-```
+## Признаки и разбиение
 
-## Масштаб 30+ акций
-
-`Universe.from_tickers([...30...])` — env и dataset уже принимают произвольный N.  
-Учти: obs растёт как `O(N * n_features)`, PPO MLP станет тяжелее; при необходимости позже — shared encoder / тикер-эмбеддинги.
+`traider/features/v4.py` рассчитывает признаки по историческим барам. Alpha использует локальный Feature Store под `data/feature_store/`. RL готовит независимый ряд для каждой бумаги и агрегирует исходные бары до таймфрейма профиля. Alpha, NoteTorch и RL сохраняют хронологию при выборе и проверке моделей. Метки Alpha очищаются возле границ выборок с учётом даты, когда реализовался результат.

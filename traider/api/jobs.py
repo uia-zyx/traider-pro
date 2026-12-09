@@ -15,21 +15,8 @@ from typing import Any, Literal
 
 from traider.api.job_commands import build_job_command
 from traider.api.job_results import collect_job_result, write_json
+from traider.api.schemas import JobType
 
-JobType = Literal[
-    "train_alpha",
-    "train_alpha_rank",
-    "nested_wf_rank",
-    "policy_benchmark",
-    "backtest_alpha",
-    "build_features",
-    "screen_universe",
-    "screen_speculate",
-    "train_rl",
-    "train_rl_sweep",
-    "backtest_rl",
-    "train_note_torch",
-]
 JobStatus = Literal["queued", "running", "completed", "failed", "stopped"]
 
 
@@ -73,6 +60,8 @@ class JobManager:
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 job = Job(**{k: raw[k] for k in Job.__dataclass_fields__ if k in raw})
+                if job.id != path.parent.name:
+                    continue
                 if job.status in ("queued", "running"):
                     job.status = "failed"
                     job.error = "interrupted (api restart)"
@@ -170,9 +159,11 @@ class JobManager:
                 error = str((result or {}).get("error") or f"exit_code={code}")
             elif result is not None and result.get("ok") is False:
                 error = str(result.get("error") or "job reported failure")
-            elif job.type == "nested_wf_rank" and result is not None:
+            elif result is not None and job.type in ("train_alpha_rank", "nested_wf_rank"):
+                evaluation = result if job.type == "nested_wf_rank" else result.get("walk_forward")
                 root = Path(os.environ.get("LOG_DIR", "logs/traider")).parent
-                write_json(root / "nested_wf_rank" / "latest.json", result)
+                if isinstance(evaluation, dict):
+                    write_json(root / "nested_wf_rank" / "latest.json", evaluation)
         except Exception as exc:
             error = str(exc)
         finally:

@@ -1,12 +1,13 @@
 """Build liquid MOEX universe from local backup parquet."""
 from __future__ import annotations
 
-import json
+import math
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
+from traider.data.runtime_state import write_json_atomic
 
 _TICKER_CATEGORY: dict[str, str] = {
     "SBER": "1_bluechip",
@@ -50,7 +51,7 @@ def screen_liquid(
         if "volume" not in df.columns:
             continue
         med = float(df["volume"].median())
-        if med < min_median_volume:
+        if not math.isfinite(med) or med < min_median_volume:
             continue
         rows.append(
             {
@@ -76,7 +77,5 @@ def build_and_save_universe(
         "n": len(tickers),
         "screen": rows,
     }
-    path = Path(out_json)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_json_atomic(Path(out_json), payload)
     return payload

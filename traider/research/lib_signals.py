@@ -28,25 +28,25 @@ def _hlc(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _rank_cs(mat: np.ndarray) -> np.ndarray:
-    """Row-wise rank to (0.05, 0.95)."""
-    n = mat.shape[1]
-    ranks = np.empty_like(mat, dtype=np.float64)
-    order = np.argsort(mat, axis=1)
-    for i in range(mat.shape[0]):
-        ranks[i, order[i]] = np.linspace(0.05, 0.95, n)
-    return ranks
+    """Rank observed values, sharing ranks at ties and neutralizing missing scores."""
+    values = pd.DataFrame(np.where(np.isfinite(mat), mat, np.nan))
+    ranks = values.rank(axis=1, method="average")
+    span = (values.notna().sum(axis=1) - 1).replace(0, np.nan)
+    return (0.05 + 0.90 * ranks.sub(1.0).div(span, axis=0)).fillna(0.5).to_numpy()
 
 
 def _align_closes(frames: dict[str, pd.DataFrame], tickers: list[str]) -> tuple[pd.DatetimeIndex, np.ndarray]:
-    idx = None
-    for t in tickers:
-        ix = pd.DatetimeIndex(pd.to_datetime(frames[t].index))
-        idx = ix if idx is None else idx.intersection(ix)
-    idx = idx.sort_values()
-    mat = np.column_stack(
-        [frames[t].reindex(idx)["close"].ffill().bfill().to_numpy(np.float64) for t in tickers]
-    )
-    return idx, mat
+    if not tickers:
+        return pd.DatetimeIndex([]), np.empty((0, 0), dtype=np.float64)
+    closes = pd.concat(
+        [
+            pd.Series(_close(frames[t]), index=pd.DatetimeIndex(frames[t].index), name=t)
+            for t in tickers
+        ],
+        axis=1,
+        join="inner",
+    ).sort_index()
+    return closes.index, closes.ffill().to_numpy(np.float64)
 
 
 def _expand(scores_aligned: dict[str, np.ndarray], idx: pd.DatetimeIndex, frames: dict[str, pd.DataFrame], tickers: list[str]) -> dict[str, np.ndarray]:
@@ -54,9 +54,7 @@ def _expand(scores_aligned: dict[str, np.ndarray], idx: pd.DatetimeIndex, frames
     for t in tickers:
         ser = pd.Series(scores_aligned[t], index=idx)
         out[t] = (
-            ser.reindex(pd.DatetimeIndex(pd.to_datetime(frames[t].index)))
-            .ffill()
-            .bfill()
+            ser.reindex(pd.DatetimeIndex(frames[t].index), method="ffill")
             .fillna(0.5)
             .to_numpy(np.float64)
         )
@@ -125,7 +123,7 @@ def signal_ewma_trend(frames: dict[str, pd.DataFrame], tickers: list[str], *, fa
         c = pd.Series(_close(frames[t]))
         f = c.ewm(span=fast, adjust=False).mean()
         s = c.ewm(span=slow, adjust=False).mean()
-        side = np.where(f > s, 1.0, -1.0)
+        side = np.sign(f - s)
         out[t] = score_from_side(side)
     return out
 
@@ -134,7 +132,7 @@ def signal_ts_mom(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: i
     out = {}
     for t in tickers:
         c = pd.Series(_close(frames[t]))
-        r = c.pct_change(win).fillna(0.0).to_numpy(np.float64)
+        r = c.pct_change(win, fill_method=None).fillna(0.0).to_numpy(np.float64)
         out[t] = score_from_side(np.sign(r))
     return out
 
@@ -142,9 +140,9 @@ def signal_ts_mom(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: i
 def signal_vol_adj_mom(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: int = 60, vol_win: int = 20) -> dict[str, np.ndarray]:
     idx, mat = _align_closes(frames, tickers)
     closes = pd.DataFrame(mat, index=idx, columns=tickers)
-    mom = closes.pct_change(win)
-    vol = closes.pct_change().rolling(vol_win, min_periods=vol_win).std().replace(0, np.nan)
-    score = (mom / vol).fillna(0.0).to_numpy(np.float64)
+    mom = closes.pct_change(win, fill_method=None)
+    vol = closes.pct_change(fill_method=None).rolling(vol_win, min_periods=vol_win).std().replace(0, np.nan)
+    score = (mom / vol).to_numpy(np.float64)
     ranks = _rank_cs(score)
     aligned = {t: ranks[:, j] for j, t in enumerate(tickers)}
     return _expand(aligned, idx, frames, tickers)
@@ -154,7 +152,7 @@ def signal_cs_rev(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: i
     """Short-horizon cross-sectional reversal."""
     idx, mat = _align_closes(frames, tickers)
     closes = pd.DataFrame(mat, index=idx, columns=tickers)
-    ret = closes.pct_change(win).fillna(0.0).to_numpy(np.float64)
+    ret = closes.pct_change(win, fill_method=None).to_numpy(np.float64)
     ranks = _rank_cs(-ret)  # losers → high score
     aligned = {t: ranks[:, j] for j, t in enumerate(tickers)}
     return _expand(aligned, idx, frames, tickers)
@@ -163,7 +161,7 @@ def signal_cs_rev(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: i
 def signal_low_vol(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: int = 20) -> dict[str, np.ndarray]:
     idx, mat = _align_closes(frames, tickers)
     closes = pd.DataFrame(mat, index=idx, columns=tickers)
-    vol = closes.pct_change().rolling(win, min_periods=win).std().fillna(0.0).to_numpy(np.float64)
+    vol = closes.pct_change(fill_method=None).rolling(win, min_periods=win).std().to_numpy(np.float64)
     ranks = _rank_cs(-vol)  # low vol → high score
     aligned = {t: ranks[:, j] for j, t in enumerate(tickers)}
     return _expand(aligned, idx, frames, tickers)
@@ -172,25 +170,27 @@ def signal_low_vol(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: 
 def signal_pca_resid(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: int = 60, n_comp: int = 1) -> dict[str, np.ndarray]:
     """Idiosyncratic residual momentum via sklearn PCA on returns."""
     idx, mat = _align_closes(frames, tickers)
-    rets = pd.DataFrame(mat, index=idx, columns=tickers).pct_change().fillna(0.0).to_numpy(np.float64)
+    rets = pd.DataFrame(mat, index=idx, columns=tickers).pct_change(fill_method=None).to_numpy(np.float64)
     n_comp = max(1, min(n_comp, len(tickers) - 1))
-    resid = np.zeros_like(rets)
-    # rolling expanding PCA every ~win bars for speed
+    resid = np.full_like(rets, np.nan)
     step = max(10, win // 3)
     for i in range(win, len(rets)):
-        if i % step != 0 and i != len(rets) - 1:
+        if (i - win) % step:
             resid[i] = resid[i - 1]
             continue
         window = rets[i - win : i]
+        if not np.isfinite(window).all():
+            continue
         try:
             pca = PCA(n_components=n_comp)
             pca.fit(window)
             recon = pca.inverse_transform(pca.transform(window[-1:]))[0]
             resid[i] = window[-1] - recon
-        except Exception:
-            resid[i] = 0.0
+        except (ValueError, np.linalg.LinAlgError):
+            continue
     # residual momentum = rolling sum of resid
-    rsm = pd.DataFrame(resid, index=idx).rolling(win // 2, min_periods=5).sum().fillna(0.0).to_numpy(np.float64)
+    roll = max(1, win // 2)
+    rsm = pd.DataFrame(resid, index=idx).rolling(roll, min_periods=min(5, roll)).sum().to_numpy(np.float64)
     ranks = _rank_cs(rsm)
     aligned = {t: ranks[:, j] for j, t in enumerate(tickers)}
     return _expand(aligned, idx, frames, tickers)
@@ -207,7 +207,7 @@ def signal_ridge_forecast(
     """Causal rolling Ridge next-return forecast → cross-sectional rank score."""
     idx, mat = _align_closes(frames, tickers)
     closes = pd.DataFrame(mat, index=idx, columns=tickers)
-    rets = closes.pct_change().fillna(0.0)
+    rets = closes.pct_change(fill_method=None)
     n = len(idx)
     pred = np.zeros((n, len(tickers)), dtype=np.float64)
     # features: stacked lag returns across universe (shared model)
@@ -215,24 +215,20 @@ def signal_ridge_forecast(
     for lb in lookbacks:
         feats.append(rets.shift(lb))
     X_all = pd.concat(feats, axis=1).fillna(0.0).to_numpy(np.float64)
-    y_all = rets.shift(-1).fillna(0.0).to_numpy(np.float64)  # next ret; causal when predicting at i using X[i] fitted on <i
+    y_all = rets.shift(-1).to_numpy(np.float64)
     min_train = max(80, max(lookbacks) + 20)
     model = None
     scaler = StandardScaler()
-    for i in range(min_train, n - 1):
+    for i in range(min_train, n):
         if model is None or (i - min_train) % refit_every == 0:
-            X_tr = X_all[:i]
-            y_tr = y_all[:i].mean(axis=1)  # market mean target as regularizer base
-            # multi-output: fit per ticker quickly via one shared design + separate Ridge
-            Xs = scaler.fit_transform(X_tr)
-            model = []
-            for j in range(len(tickers)):
-                r = Ridge(alpha=alpha)
-                r.fit(Xs, y_all[:i, j])
-                model.append(r)
+            # The last fit target is realized at the current known close.
+            eligible = np.isfinite(y_all[:i]).all(axis=1)
+            if eligible.sum() < min_train - 1:
+                continue
+            Xs = scaler.fit_transform(X_all[:i][eligible])
+            model = Ridge(alpha=alpha).fit(Xs, y_all[:i][eligible])
         Xs_i = scaler.transform(X_all[i : i + 1])
-        for j, r in enumerate(model):
-            pred[i, j] = float(r.predict(Xs_i)[0])
+        pred[i] = model.predict(Xs_i)[0]
     ranks = _rank_cs(pred)
     aligned = {t: ranks[:, j] for j, t in enumerate(tickers)}
     return _expand(aligned, idx, frames, tickers)
@@ -267,7 +263,7 @@ def signal_cci(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: int 
 
 def signal_roc(frames: dict[str, pd.DataFrame], tickers: list[str], *, win: int = 12) -> dict[str, np.ndarray]:
     idx, mat = _align_closes(frames, tickers)
-    roc = pd.DataFrame(mat, index=idx, columns=tickers).pct_change(win).fillna(0.0).to_numpy(np.float64)
+    roc = pd.DataFrame(mat, index=idx, columns=tickers).pct_change(win, fill_method=None).to_numpy(np.float64)
     ranks = _rank_cs(roc)
     aligned = {t: ranks[:, j] for j, t in enumerate(tickers)}
     return _expand(aligned, idx, frames, tickers)

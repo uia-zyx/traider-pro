@@ -420,16 +420,27 @@ class AutoScoreBody(BaseModel):
     )
 
 
-class AutoProposeBody(BaseModel):
+class AutoPortfolioOptions(BaseModel):
+    weight_mode: str | None = None
+    topk: int | None = Field(default=None, ge=1, le=15)
+    use_meta_size: bool | None = None
+    rebalance_every: int | None = Field(default=None, ge=1, le=200)
+
+    def portfolio_overrides(self) -> dict[str, Any]:
+        config: dict[str, Any] = self.model_dump(
+            include={"weight_mode", "use_meta_size", "rebalance_every"}, exclude_none=True
+        )
+        if self.topk is not None:
+            config.update(topk_long=self.topk, topk_short=self.topk)
+        return config
+
+
+class AutoProposeBody(AutoPortfolioOptions):
     model: str | None = None
     tickers: list[str] | None = None
     lookback_days: int = Field(default=400, ge=60, le=2000)
     cash: float | None = Field(default=None, ge=0)
     signal: str | None = None
-    weight_mode: str | None = None
-    topk: int | None = Field(default=None, ge=1, le=10)
-    use_meta_size: bool | None = None
-    rebalance_every: int | None = Field(default=None, ge=1, le=200)
     auto_leverage: bool | None = None
     leverage: float | None = Field(default=None, ge=1, le=50)
 
@@ -440,7 +451,7 @@ class AutoExecuteBody(BaseModel):
     orders: list[dict[str, Any]] | None = None
 
 
-class AutoStartBody(BaseModel):
+class AutoStartBody(AutoPortfolioOptions):
     model: str | None = None
     tickers: list[str] | None = None
     lookback_days: int = Field(default=400, ge=60, le=2000)
@@ -452,7 +463,7 @@ class AutoStartBody(BaseModel):
     leverage: float | None = Field(default=None, ge=1, le=50)
 
 
-class AutoSimulateBody(BaseModel):
+class AutoSimulateBody(AutoPortfolioOptions):
     date_from: str = Field(..., description="YYYY-MM-DD")
     date_to: str = Field(..., description="YYYY-MM-DD inclusive")
     model: str | None = None
@@ -460,10 +471,6 @@ class AutoSimulateBody(BaseModel):
     lookback_days: int = Field(default=400, ge=60, le=2000)
     signal: str | None = None
     cash: float = Field(default=1_000_000.0, ge=10_000, le=1e9)
-    weight_mode: str | None = None
-    topk: int | None = Field(default=None, ge=1, le=15)
-    use_meta_size: bool | None = None
-    rebalance_every: int | None = Field(default=None, ge=1, le=200)
     auto_leverage: bool = False
     leverage: float | None = Field(default=None, ge=1, le=50)
 
@@ -499,6 +506,7 @@ def auto_start(body: AutoStartBody | None = None) -> dict:
             signal=body.signal,
             auto_leverage=body.auto_leverage,
             leverage=body.leverage,
+            portfolio_cfg=body.portfolio_overrides(),
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
@@ -523,6 +531,8 @@ def auto_run_once(body: AutoStartBody | None = None) -> dict:
     body = body or AutoStartBody()
     eng = get_auto_engine()
     try:
+        if str(body.signal or "").strip().lower() in {"note", "note_torch", "rl_note"}:
+            return eng.run_once(signal=body.signal)
         if body.model:
             try:
                 eng.model_path = resolve_model_path(body.model)
@@ -547,6 +557,7 @@ def auto_run_once(body: AutoStartBody | None = None) -> dict:
             allow_real=body.allow_real and not body.dry_run,
             model_path=body.model,
             tickers=body.tickers,
+            portfolio_cfg=body.portfolio_overrides(),
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
@@ -582,16 +593,7 @@ def auto_propose(body: AutoProposeBody | None = None) -> dict:
 
     body = body or AutoProposeBody()
     try:
-        overrides: dict[str, object] = {}
-        if body.weight_mode:
-            overrides["weight_mode"] = body.weight_mode
-        if body.topk is not None:
-            overrides["topk_long"] = body.topk
-            overrides["topk_short"] = body.topk
-        if body.use_meta_size is not None:
-            overrides["use_meta_size"] = body.use_meta_size
-        if body.rebalance_every is not None:
-            overrides["rebalance_every"] = body.rebalance_every
+        overrides = body.portfolio_overrides()
         return get_auto_engine().propose(
             model_path=body.model,
             tickers=body.tickers,
@@ -630,16 +632,7 @@ def auto_simulate(body: AutoSimulateBody) -> dict:
     """Офлайн-симуляция авто: даты → сделки модели + equity (logs/sims/auto_sim_*)."""
     from traider.live.auto_sim import simulate_auto
 
-    overrides: dict[str, object] = {}
-    if body.weight_mode:
-        overrides["weight_mode"] = body.weight_mode
-    if body.topk is not None:
-        overrides["topk_long"] = body.topk
-        overrides["topk_short"] = body.topk
-    if body.use_meta_size is not None:
-        overrides["use_meta_size"] = body.use_meta_size
-    if body.rebalance_every is not None:
-        overrides["rebalance_every"] = body.rebalance_every
+    overrides = body.portfolio_overrides()
     if body.auto_leverage:
         overrides["auto_leverage"] = True
     elif body.leverage is not None:

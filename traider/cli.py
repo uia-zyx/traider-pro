@@ -15,12 +15,13 @@ def main(argv: list[str] | None = None) -> int | None:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     uni_p = sub.add_parser("screen-universe", help="Screen liquid tickers → JSON")
-    uni_p.add_argument("--out", type=str, default="configs/universe_liquid.json")
+    uni_p.add_argument("--out", type=str, default=None, help="Defaults to DATA_DIR/state/universe_liquid.json")
     uni_p.add_argument("--max-names", type=int, default=40)
     uni_p.add_argument("--min-median-volume", type=float, default=30_000.0)
 
     sp_p = sub.add_parser("screen-speculate", help="Rank MOEX names for speculation → JSON")
-    sp_p.add_argument("--out", type=str, default="configs/universe_speculate.json")
+    sp_p.add_argument("--out", type=str, default=None, help="Defaults to DATA_DIR/state/universe_speculate.json")
+    sp_p.add_argument("--preview-only", action="store_true", help="Write the screen without replacing the training universe")
     sp_p.add_argument("--top-n", type=int, default=15)
     sp_p.add_argument("--min-median-volume", type=float, default=20_000.0)
     sp_p.add_argument("--min-bars", type=int, default=800)
@@ -101,7 +102,7 @@ def main(argv: list[str] | None = None) -> int | None:
 
     rl_bt = sub.add_parser("backtest-rl", help="Holdout backtest for RL policy zip")
     rl_bt.add_argument("--model", type=str, required=True)
-    rl_bt.add_argument("--config", "-c", type=str, default="configs/rl_sber.json")
+    rl_bt.add_argument("--config", "-c", type=str, help="Override the saved policy's evaluation settings")
     rl_bt.add_argument("--out-dir", type=str, default=None)
 
     sub.add_parser("api", help="Run FastAPI server (requires traider[api])")
@@ -196,28 +197,31 @@ def main(argv: list[str] | None = None) -> int | None:
 
 
     if args.cmd == "screen-speculate":
+        from traider.data.runtime_state import SPECULATE_UNIVERSE, state_path
         from traider.data.speculate_screen import build_and_save_speculate
 
         out = build_and_save_speculate(
             data_dir,
-            Path(args.out),
+            Path(args.out) if args.out else state_path(SPECULATE_UNIVERSE),
             top_n=int(args.top_n),
             min_median_volume=float(args.min_median_volume),
             min_bars=int(args.min_bars),
             interval=str(getattr(args, "interval", "1h") or "1h"),
-            min_valtoday=float(getattr(args, "min_valtoday", 5_000_000.0) or 5_000_000.0),
+            min_valtoday=float(args.min_valtoday),
             force_board=bool(getattr(args, "force_board", False)),
             fetch_remote=True,
+            also_liquid=not args.preview_only,
         )
         print(json.dumps({"ok": True, **out}, ensure_ascii=False, indent=2, default=str))
         return
 
     if args.cmd == "screen-universe":
+        from traider.data.runtime_state import LIQUID_UNIVERSE, state_path
         from traider.data.liquid_universe import build_and_save_universe
 
         out = build_and_save_universe(
             data_dir,
-            Path(args.out),
+            Path(args.out) if args.out else state_path(LIQUID_UNIVERSE),
             max_names=int(args.max_names),
             min_median_volume=float(args.min_median_volume),
         )
@@ -226,8 +230,13 @@ def main(argv: list[str] | None = None) -> int | None:
 
     raw = {}
     cfg_path = getattr(args, "config", None)
-    if cfg_path and Path(cfg_path).exists():
-        raw = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    if cfg_path:
+        try:
+            raw = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            p.error(f"cannot read config {cfg_path!r}: {exc}")
+        if not isinstance(raw, dict):
+            p.error(f"config {cfg_path!r} must contain a JSON object")
 
     def _tickers() -> list[str]:
         requested = raw.get("tickers") or []
@@ -237,14 +246,16 @@ def main(argv: list[str] | None = None) -> int | None:
             ):
                 p.error("tickers must be a list of non-empty instrument symbols")
             return list(dict.fromkeys(name.strip().upper() for name in requested))
-        uni_path = Path("configs/universe_liquid.json")
+        from traider.data.runtime_state import LIQUID_UNIVERSE, resolve_state_path, state_path
+
+        uni_path = resolve_state_path(LIQUID_UNIVERSE)
         if uni_path.exists():
             return json.loads(uni_path.read_text(encoding="utf-8"))["tickers"]
         from traider.data.liquid_universe import build_and_save_universe
 
         screened = build_and_save_universe(
             data_dir,
-            uni_path,
+            state_path(LIQUID_UNIVERSE),
             max_names=int(raw.get("max_names") or 40),
             min_median_volume=float(raw.get("min_median_volume") or 30_000),
         )
@@ -275,88 +286,37 @@ def main(argv: list[str] | None = None) -> int | None:
         )
         return
 
-    if args.cmd == "train-alpha-rank":
-        from traider.alpha.train_rank import train_alpha_rank
+    if args.cmd in ("train-alpha-rank", "nested-wf-rank"):
         from traider.logutil import setup_logging
+        from traider.sdk import TrainingContext
+        from traider.sdk.application import application_pipeline
 
         setup_logging()
-        tickers = _tickers()
-        out_dir = args.out_dir or str(ckpt / "alpha")
-        result = train_alpha_rank(
-            tickers,
-            data_dir,
-            out_dir,
-            lookback_days=int(
-                args.lookback_days
-                or raw.get("lookback_days")
-                or raw.get("moex_lookback_days")
-                or 1500
-            ),
-            horizon=int(args.horizon or raw.get("horizon") or raw.get("max_horizon") or 54),
-            holdout_months=int(raw.get("holdout_months", 6)),
-            n_splits=int(raw.get("n_splits") or 4),
-            run_name=str(args.run_name or raw.get("rank_run_name") or "alpha_rank_v3_vol"),
+        params = {**raw, "tickers": _tickers()}
+        if args.lookback_days is not None:
+            params["lookback_days"] = args.lookback_days
+        if args.cmd == "train-alpha-rank":
+            mode = "train_alpha_rank"
+            out = Path(args.out_dir or ckpt / "alpha")
+            params["out_dir"] = str(out)
+            params["run_name"] = args.run_name or raw.get("rank_run_name") or "alpha_rank_v3_vol"
+            if args.horizon is not None:
+                params["horizon"] = args.horizon
+        else:
+            mode = "nested_wf_rank"
+            path = Path(args.out)
+            out = path.parent
+            params["out"] = str(path)
+            if args.horizons is not None:
+                params["horizons"] = args.horizons
+            if args.max_folds is not None:
+                params["max_folds"] = args.max_folds
+        result = application_pipeline(plugins=False).run(
+            mode, TrainingContext(params, data_dir, ckpt, out),
         )
-        print(
-            json.dumps(
-                {"ok": True, "model_path": result.model_path, **result.metrics},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return
-
-    if args.cmd == "nested-wf-rank":
-        from traider.alpha.nested_wf_rank import run_nested_wf_rank
-        from traider.logutil import setup_logging
-
-        setup_logging()
-        tickers = _tickers()
-        horizon = int(raw.get("horizon") or raw.get("max_horizon") or 54)
-        raw_horizons = args.horizons or raw.get("horizons") or (horizon,)
-        if isinstance(raw_horizons, str):
-            raw_horizons = raw_horizons.split(",")
-        hs = tuple(int(value) for value in raw_horizons if str(value).strip())
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        result = run_nested_wf_rank(
-            tickers,
-            data_dir,
-            lookback_days=int(
-                args.lookback_days
-                or raw.get("lookback_days")
-                or raw.get("moex_lookback_days")
-                or 1500
-            ),
-            horizon=horizon,
-            horizons=hs or (horizon,),
-            max_folds=args.max_folds if args.max_folds is not None else raw.get("max_folds"),
-            train_months=int(raw.get("train_months", 12)),
-            val_months=int(raw.get("val_months", 2)),
-            test_months=int(raw.get("test_months", 1)),
-            step_months=int(raw.get("step_months", raw.get("test_months", 1))),
-            exclude_holdout_from=raw.get("exclude_holdout_from"),
-            holdout_months=int(raw.get("holdout_months", 6)),
-            fee_rate=float(raw.get("fee_rate", 0.0003)),
-            slippage=float(raw.get("slippage", 0.0001)),
-            overnight_borrow_rate=float(raw.get("overnight_borrow_rate", 0.20)),
-            overnight_short_rate=float(raw.get("overnight_short_rate", 0.10)),
-            vol_scale_labels=bool(raw.get("vol_scale_labels", True)),
-            use_meta=bool(raw.get("use_meta", False)),
-        )
-        out_path.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        # also mirror latest
-        latest = out_path.parent / "latest.json"
-        if latest.resolve() != out_path.resolve():
-            latest.write_text(
-                json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-        summary = {k: result[k] for k in result if k != "folds"}
-        ok = bool(result["n_valid_folds"])
-        print(json.dumps({"ok": ok, "out": str(out_path), **summary}, ensure_ascii=False, indent=2))
-        return 0 if ok else 1
+        summary = {k: v for k, v in result.payload.items() if k != "folds"}
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0 if result.ok else 1
 
     if args.cmd == "train-alpha":
         from traider.logutil import setup_logging
@@ -517,9 +477,20 @@ def main(argv: list[str] | None = None) -> int | None:
         spec = roster.get(args.agent)
         if spec is None:
             p.error(f"unknown RL agent {args.agent!r} (available: {', '.join(roster)})")
+        ticker = rl_cfg.get("ticker")
+        if "tickers" in rl_cfg:
+            tickers = rl_cfg["tickers"]
+            if (
+                not isinstance(tickers, list)
+                or len(tickers) != 1
+                or not isinstance(tickers[0], str)
+                or not tickers[0].strip()
+            ):
+                p.error("train-rl requires one ticker; use train-rl-sweep for multiple tickers")
+            ticker = tickers[0]
         out = train_agent(
             spec,
-            ticker=str(rl_cfg.get("ticker") or "SBER"),
+            ticker=str(ticker or "SBER"),
             data_dir=data_dir,
             out_dir=args.out_dir or str(ckpt / "rl"),
             lookback_days=int(rl_cfg.get("lookback_days") or 900),
@@ -536,21 +507,23 @@ def main(argv: list[str] | None = None) -> int | None:
 
     if args.cmd == "train-rl-sweep":
         from traider.logutil import setup_logging
-        from traider.rl.sweep import run_sweep
+        from traider.sdk import TrainingContext
+        from traider.sdk.application import application_pipeline
 
         setup_logging()
         rl_cfg = dict(raw) if raw else json.loads(
             Path("configs/rl_sber.json").read_text(encoding="utf-8")
         )
-        rl_cfg["data_dir"] = data_dir
         rl_cfg["out_dir"] = args.out_dir or rl_cfg.get("out_dir") or str(ckpt / "rl")
         if args.n_models is not None:
             rl_cfg["n_models"] = int(args.n_models)
         if args.timesteps_scale is not None:
             rl_cfg["timesteps_scale"] = float(args.timesteps_scale)
-        out = run_sweep(rl_cfg)
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0 if out["ok"] else 1
+        result = application_pipeline(plugins=False).run(
+            "train_rl_sweep", TrainingContext(rl_cfg, data_dir, ckpt, Path(rl_cfg["out_dir"])),
+        )
+        print(json.dumps(dict(result.payload), ensure_ascii=False, indent=2))
+        return 0 if result.ok else 1
 
     if args.cmd == "backtest-rl":
         from traider.logutil import setup_logging

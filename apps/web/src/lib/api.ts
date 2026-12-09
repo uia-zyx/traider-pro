@@ -48,6 +48,7 @@ export type JobType =
   | "train_rl_sweep"
   | "backtest_rl"
   | "train_note_torch"
+  | "train_sdk"
 
 export type Job = {
   id: string
@@ -528,6 +529,10 @@ export const api = {
     signal?: string
     auto_leverage?: boolean
     leverage?: number
+    weight_mode?: string
+    topk?: number
+    use_meta_size?: boolean
+    rebalance_every?: number
   }) =>
     request<Record<string, unknown>>("/api/live/auto/start", {
       method: "POST",

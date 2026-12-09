@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from traider.data.runtime_state import LIQUID_UNIVERSE, read_json_object, resolve_state_path
 from traider.logutil import get_logger
 from traider.live.auto import _engine_from_cfg, _merge_signal_portfolio, resolve_model_path
 from traider.portfolio.engine import backtest_alpha_portfolio
@@ -97,13 +98,14 @@ def simulate_auto(
     if end <= start:
         raise ValueError("date_to должен быть ≥ date_from")
 
-    sid = "alpha"
-    use = [str(t).upper() for t in (tickers or []) if t]
-    if len(use) < 2:
-        uni = Path("configs/universe_liquid.json")
-        if uni.exists():
-            raw = json.loads(uni.read_text(encoding="utf-8"))
-            use = [str(t).upper() for t in (raw.get("tickers") or [])][:12]
+    sid = (signal or "alpha").strip().lower()
+    if sid != "alpha":
+        raise ValueError("Историческая симуляция терминала поддерживает Alpha")
+    explicit_tickers = tickers is not None
+    if tickers is None:
+        universe = read_json_object(resolve_state_path(LIQUID_UNIVERSE))
+        tickers = universe.get("tickers") or []
+    use = list(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))
     if len(use) < 2:
         raise RuntimeError("нужно ≥2 тикера для симуляции авто")
 
@@ -117,9 +119,9 @@ def simulate_auto(
     frames, scores, model_path = _score_alpha(model, use, lookback_days=lb)
     frames, scores = _slice_frames(frames, scores, start, end)
     tickers_ok = [t for t in use if t in frames and t in scores]
-    if len(tickers_ok) < 2:
-        # keep whatever survived
-        tickers_ok = sorted(set(frames.keys()) & set(scores.keys()))
+    if explicit_tickers and len(tickers_ok) != len(use):
+        missing = [t for t in use if t not in tickers_ok]
+        raise ValueError(f"в окне {date_from}…{date_to} нет данных для выбранных тикеров: {', '.join(missing)}")
     if len(tickers_ok) < 2:
         raise RuntimeError(
             f"в окне {date_from}…{date_to} мало пересекающихся баров (≥2 тикера)"

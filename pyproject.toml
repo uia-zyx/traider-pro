@@ -58,6 +58,10 @@ filterwarnings = ["ignore::DeprecationWarning"]
 
 [project.scripts]
 traider = "traider.cli:main"
+traider-train = "traider.sdk.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["traider*"]
+
+[tool.setuptools.package-data]
+"traider.models.note" = ["default_config.json"]

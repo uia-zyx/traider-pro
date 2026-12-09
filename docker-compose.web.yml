@@ -1,9 +1,6 @@
 services:
   api:
     image: traider:latest
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile
     working_dir: /app
     volumes:
       - ./traider:/app/traider
@@ -14,7 +11,6 @@ services:
       - ./scripts:/app/scripts
       - ./experiments:/app/experiments
       - ./tests:/app/tests:ro
-      - ./llm.key:/app/llm.key:ro
     environment:
       - DATA_DIR=/app/data
       - CHECKPOINT_DIR=/app/checkpoints
@@ -24,17 +20,16 @@ services:
       - APP_ROOT=/app
       - BCS_REFRESH_TOKEN=${BCS_REFRESH_TOKEN:-}
       - BCS_CLIENT_ID=${BCS_CLIENT_ID:-trade-api-write}
-      - MOEX_SSL_VERIFY=${MOEX_SSL_VERIFY:-0}
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      - MOEX_SSL_VERIFY=${MOEX_SSL_VERIFY:-1}
       - API_PORT=8000
+      - API_RELOAD=${API_RELOAD:-0}
+      - TRAIDER_TRAINING_PLUGINS=${TRAIDER_TRAINING_PLUGINS:-}
       - LLM_BASE_URL=${LLM_BASE_URL:-https://openrouter.ai/api/v1}
       - LLM_API_KEY=${LLM_API_KEY:-}
       - LLM_MODEL=${LLM_MODEL:-~recursive/flint-latest:free}
       - LLM_TIMEOUT_SEC=${LLM_TIMEOUT_SEC:-90}
-      - LLM_KEY_FILE=${LLM_KEY_FILE:-/app/llm.key}
-      - NVIDIA_VISIBLE_DEVICES=all
-      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-      - CUDA_MODULE_LOADING=LAZY
+      - LLM_KEY_FILE=${LLM_KEY_FILE:-/app/configs/llm.key}
       # S3/MinIO artifacts — set ARTIFACT_S3_ENDPOINT to enable (e.g. http://minio:9000)
       - ARTIFACT_S3_ENDPOINT=${ARTIFACT_S3_ENDPOINT:-}
       - ARTIFACT_S3_BUCKET=${ARTIFACT_S3_BUCKET:-traider}
@@ -43,19 +38,11 @@ services:
       - ARTIFACT_S3_REGION=${ARTIFACT_S3_REGION:-us-east-1}
       - ARTIFACT_S3_SECURE=${ARTIFACT_S3_SECURE:-0}
       - ARTIFACT_PREFIX=${ARTIFACT_PREFIX:-traider}
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
     ports:
       - "29173:8000"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     entrypoint: ["/bin/bash", "/app/scripts/api-entrypoint.sh"]
-    ipc: host
 
   # Optional object storage: docker compose --profile storage up -d minio
   minio:

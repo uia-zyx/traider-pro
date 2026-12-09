@@ -1,49 +1,34 @@
 # Быстрый старт
 
-## Установка (локально)
+Из корня репозитория запустите CPU-сборку веб-приложения.
 
 ```bash
-pip install -e .
+docker build -t traider:latest .
+docker compose -f docker-compose.web.yml --profile build run --rm web-build
+docker compose -f docker-compose.web.yml up -d
 ```
 
-Нужны Python ≥ 3.11, PyTorch (для SB3), GPU опционален (`MlpPolicy` на CPU).
+Интерфейс доступен на `http://localhost:38417`. Проверьте API через `curl --fail http://localhost:29173/api/health`.
 
-## Docker
+В разделе «Данные» загрузите историю MOEX или подготовьте [локальный архив свечей](07-data.md). Откройте `/lab` для Alpha и NoteTorch, `/rl` для отдельных RL-политик или `/compare` для сравнения базовых и обучаемых подходов.
+
+## Запуск без Docker
+
+Нужны Python 3.11+ и Node.js 22.
 
 ```bash
-docker compose -f docker-compose.train.yml build
-docker compose -f docker-compose.train.yml run --rm trainer traider train -c configs/train_short.json
-docker compose -f docker-compose.train.yml --profile sim run --rm sim
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[alpha,api,rl,dev]'
+python -m uvicorn traider.api.app:app --port 29173
 ```
 
-Тома: `traider/`, `configs/`, `data/`, `checkpoints/`, `logs/`.
+Во втором терминале:
 
-## Минимальный Python-скрипт
-
-```python
-from traider import Trainer, load_training_job
-
-job = load_training_job("configs/train_short.json")
-trainer = Trainer(job.config)
-trainer.prepare()
-result = trainer.fit(timesteps=job.timesteps)
-print(result)
-print(trainer.evaluate("sim"))
+```bash
+cd apps/web
+npm ci
+npm run dev
 ```
 
-## Что появится на диске
-
-| Путь | Содержимое |
-|---|---|
-| `data/portfolio_*` | кэш train/sim/val pickle |
-| `checkpoints/sb3/` | PPO zip + `vecnormalize.pkl` |
-| `checkpoints/sb3_best/` | лучшая модель по eval |
-| `logs/traider/` | TensorBoard |
-
-## Переменные окружения
-
-| Переменная | По умолчанию |
-|---|---|
-| `DATA_DIR` | `data` |
-| `CHECKPOINT_DIR` | `checkpoints` |
-| `LOG_DIR` | `logs/traider` |
+Настройки лежат в `configs/`. Свечи и признаки сохраняются в `data/`, модели в `checkpoints/`, отчёты и журналы в `logs/`. При локальном запуске для каждого исследования можно задать свои каталоги через переменные из [.env.example](../.env.example).

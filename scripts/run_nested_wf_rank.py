@@ -1,4 +1,4 @@
-"""CLI: nested walk-forward rank → z_sigma. Docker-only intended usage."""
+"""Run the historical top10/top30 presets through the current walk-forward evaluator."""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,7 @@ from traider.alpha.nested_wf_rank import run_nested_wf_rank
 from traider.rl.features import DEFAULT_TOP10, DEFAULT_TOP30
 
 
-def main() -> None:
+def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--data-dir", default="data")
     p.add_argument("--out", default="logs/nested_wf_rank/latest.json")
@@ -19,6 +19,8 @@ def main() -> None:
     p.add_argument("--train-months", type=int, default=12)
     p.add_argument("--val-months", type=int, default=2)
     p.add_argument("--test-months", type=int, default=1)
+    p.add_argument("--holdout-months", type=int, default=6)
+    p.add_argument("--exclude-holdout-from", help="Use a fixed final cutoff for reproducing an earlier run")
     p.add_argument("--horizons", default="54")
     p.add_argument("--universe", choices=("top10", "top30"), default="top10")
     p.add_argument("--meta", action="store_true", help="Enable meta-label sizing (off by default)")
@@ -44,7 +46,8 @@ def main() -> None:
         min_cs_score_std=args.min_cs_score_std,
         vol_scale_labels=not args.no_vol_scale,
         max_folds=args.max_folds,
-        exclude_holdout_from="2026-06-01",
+        holdout_months=args.holdout_months,
+        exclude_holdout_from=args.exclude_holdout_from,
     )
     result["created_at"] = datetime.now(timezone.utc).isoformat()
     out = Path(args.out)
@@ -52,7 +55,8 @@ def main() -> None:
     out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     summary = {k: result[k] for k in result if k != "folds"}
     print(json.dumps(summary, ensure_ascii=False), flush=True)
+    return 0 if result["n_valid_folds"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

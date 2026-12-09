@@ -11,12 +11,17 @@ import numpy as np
 import pandas as pd
 
 from traider.alpha.panel_v4 import build_or_load_ticker_features
+from traider.data.runtime_state import LIQUID_UNIVERSE, read_json_object, resolve_state_path
 from traider.features.v4 import add_cross_sectional_ranks
 from traider.logutil import get_logger
 from traider.portfolio.engine import PortfolioEngine
 from traider.portfolio.margin import discounts_array
 
 log = get_logger("traider.live.auto")
+_NOTE_SNAPSHOT_ONLY = (
+    "NoteTorch доступна для просмотра снимка сигнала. "
+    "Автоисполнение требует состояния политики и портфеля между барами."
+)
 
 _lock = threading.Lock()
 _ENGINE: "AutoLiveEngine | None" = None
@@ -226,6 +231,7 @@ class AutoLiveEngine:
         self.auto_dry_run = True
         self.auto_allow_real = False
         self.auto_leverage = False
+        self.auto_portfolio_cfg: dict[str, Any] = {}
         self.fixed_leverage: float | None = None  # если задано и не auto — форс ×L
         self.last_leverage_info: dict[str, Any] | None = None
         self._cfg_lock = threading.Lock()
@@ -292,6 +298,7 @@ class AutoLiveEngine:
             "auto_dry_run": self.auto_dry_run,
             "auto_allow_real": self.auto_allow_real,
             "auto_leverage": self.auto_leverage,
+            "auto_portfolio_cfg": dict(self.auto_portfolio_cfg),
             "fixed_leverage": self.fixed_leverage,
             "leverage_info": self.last_leverage_info,
             "cycle": self._cycle,
@@ -310,23 +317,32 @@ class AutoLiveEngine:
         cash: float | None = None,
         dry_run: bool | None = None,
         allow_real: bool | None = None,
+        signal: str | None = None,
+        portfolio_cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Один полный цикл: propose → execute."""
         with self._cfg_lock:
             mp = model_path if model_path is not None else self.model_path
-            tk = tickers if tickers is not None else list(self.tickers)
+            tk = tickers if tickers is not None else list(self.tickers) or None
             lb = int(lookback_days if lookback_days is not None else self.lookback_days)
             do_dry = self.auto_dry_run if dry_run is None else bool(dry_run)
             do_real = self.auto_allow_real if allow_real is None else bool(allow_real)
+            sid = signal or self.signal
+            cfg = {**self.auto_portfolio_cfg, **(portfolio_cfg or {})}
+            auto_lev, fixed_lev = self.auto_leverage, self.fixed_leverage
+
+        if str(sid).strip().lower() in {"note", "note_torch", "rl_note"}:
+            raise RuntimeError(_NOTE_SNAPSHOT_ONLY)
 
         proposal = self.propose(
             model_path=mp,
-            tickers=tk or None,
+            tickers=tk,
             lookback_days=lb,
             cash=cash,
-            signal=self.signal,
-            auto_leverage=self.auto_leverage,
-            leverage=self.fixed_leverage,
+            signal=sid,
+            portfolio_cfg=cfg,
+            auto_leverage=auto_lev,
+            leverage=fixed_lev,
         )
         executed = self.execute(
             orders=proposal.get("orders") or [],
@@ -357,10 +373,13 @@ class AutoLiveEngine:
         signal: str | None = None,
         auto_leverage: bool = False,
         leverage: float | None = None,
+        portfolio_cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Фоновый цикл propose→execute. Real только при allow_real=True."""
         from traider.broker.bcs import BcsError, get_live_session
 
+        if str(signal or "").strip().lower() in {"note", "note_torch", "rl_note"}:
+            raise RuntimeError(_NOTE_SNAPSHOT_ONLY)
         sess = get_live_session()
         if not sess.connected:
             raise BcsError("сначала подключите BCS (virtual или real)")
@@ -368,7 +387,10 @@ class AutoLiveEngine:
             raise BcsError("реальный авто-режим: нужен allow_real=true")
 
         sid = "alpha"
-        use_tickers = [t.upper() for t in (tickers or self.tickers or []) if t]
+        selected = self.tickers if tickers is None else tickers
+        use_tickers = list(dict.fromkeys(t.strip().upper() for t in selected if t.strip()))
+        if tickers is not None and len(use_tickers) < 2:
+            raise RuntimeError("нужно ≥2 выбранных тикера для авто-режима")
         path = resolve_model_path(model_path or self.model_path)
         if len(use_tickers) < 2:
             bundle = _load_bundle(path)
@@ -386,6 +408,7 @@ class AutoLiveEngine:
             self.auto_dry_run = bool(dry_run)
             self.auto_allow_real = bool(allow_real) and not bool(dry_run)
             self.auto_leverage = bool(auto_leverage)
+            self.auto_portfolio_cfg = dict(portfolio_cfg or {})
             try:
                 self.fixed_leverage = (
                     max(1.0, float(leverage)) if leverage is not None and float(leverage) >= 1 else None
@@ -420,21 +443,19 @@ class AutoLiveEngine:
         model_tickers: list[str] | None = None,
         series_ticker: str | None = None,
     ) -> list[str]:
-        use = [t.upper() for t in (tickers or model_tickers or self.tickers or [])]
+        if tickers is not None:
+            return list(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))
+        use = [t.strip().upper() for t in (model_tickers or self.tickers or []) if t.strip()]
         series_t = (series_ticker or "").upper() or None
         if series_t and series_t not in use:
             use = [series_t, *use]
         if len(use) < 2:
-            uni = Path("configs/universe_liquid.json")
-            if uni.exists():
-                try:
-                    raw_u = json.loads(uni.read_text(encoding="utf-8"))
-                    use = [str(t).upper() for t in (raw_u.get("tickers") or [])]
-                except Exception:
-                    pass
+            raw_u = read_json_object(resolve_state_path(LIQUID_UNIVERSE))
+            if "tickers" in raw_u:
+                use = [str(t).strip().upper() for t in (raw_u.get("tickers") or []) if str(t).strip()]
         if series_t and series_t not in use:
             use = [series_t, *use]
-        return use
+        return list(dict.fromkeys(use))
 
     def _load_feature_frames(
         self,
@@ -468,37 +489,34 @@ class AutoLiveEngine:
         lookback_days: int,
         panel_cap: int = 12000,
     ) -> dict[str, pd.DataFrame]:
-        """Raw OHLCV for note_torch (10m parquet preferred)."""
+        """Read the selected NoteTorch 10-minute inputs with exchange timestamps."""
+        from traider.signals.note_torch import normalize_ohlcv_frame
+
         ddir = _data_dir()
         frames: dict[str, pd.DataFrame] = {}
-        start = pd.Timestamp.utcnow().tz_localize(None) - pd.Timedelta(days=int(lookback_days))
+        problems: list[str] = []
+        start = pd.Timestamp.now(tz="Europe/Moscow") - pd.Timedelta(days=int(lookback_days))
         for t in use:
-            path = None
-            for cand in (
-                ddir / f"{t}_10m.parquet",
-                ddir / "parquet" / f"{t}_10m.parquet",
+            paths = (
+                ddir / f"{t}_10m.parquet", ddir / "parquet" / f"{t}_10m.parquet",
                 ddir / "moex_universe_backup" / "parquet" / f"{t}_10m.parquet",
-            ):
-                if cand.exists():
-                    path = cand
-                    break
+            )
+            path = next((candidate for candidate in paths if candidate.is_file()), None)
             if path is None:
-                log.warning("auto note skip %s: no 10m parquet", t)
+                problems.append(f"{t}: нет 10-минутных свечей")
                 continue
             try:
-                df = pd.read_parquet(path)
-                if "begin" in df.columns:
-                    df = df.copy()
-                    df["begin"] = pd.to_datetime(df["begin"])
-                    df = df.set_index("begin")
-                df = df.sort_index()
-                df = df.loc[df.index >= start]
-                need = ["open", "high", "low", "close", "volume"]
-                if any(c not in df.columns for c in need) or len(df) < 80:
-                    continue
-                frames[t] = df[need].tail(min(len(df), panel_cap)).copy()
+                df = normalize_ohlcv_frame(pd.read_parquet(path), t)
+                frame = df.loc[df.index >= start].tail(panel_cap)
+                if frame.empty:
+                    problems.append(f"{t}: нет свечей в заданном периоде")
+                else:
+                    frames[t] = frame
             except Exception as e:
-                log.warning("auto note skip %s: %s", t, e)
+                log.warning("note_torch read %s: %s", t, e)
+                problems.append(f"{t}: не удалось прочитать 10-минутные свечи")
+        if problems:
+            raise RuntimeError("note_torch: " + "; ".join(problems))
         return frames
 
     def score(
@@ -520,33 +538,33 @@ class AutoLiveEngine:
             panel_cap = max(5000, min(int(series_limit), 12000))
 
         if sid == "note_torch":
-            from traider.signals.note_torch import default_ckpt, load_checkpoint, score_ohlcv_panel
+            from traider.signals.note_torch import (
+                checkpoint_tickers, load_checkpoint, resolve_checkpoint, score_ohlcv_panel,
+            )
 
-            ckpt = Path(str(model_path)) if model_path else default_ckpt()
+            ckpt = resolve_checkpoint(model_path)
             blob = load_checkpoint(ckpt)
-            model_tickers = [str(t).upper() for t in (blob.get("tickers") or [])]
-            use = self._resolve_tickers(tickers, model_tickers=model_tickers, series_ticker=series_ticker)
-            if model_tickers:
-                use = [t for t in model_tickers if t in set(use) or not tickers]
-                if len(use) < len(model_tickers):
-                    use = list(model_tickers)
+            use = checkpoint_tickers(blob)
+            if tickers is not None:
+                requested = [t.strip().upper() for t in tickers]
+                if len(requested) != len(use) or set(requested) != set(use):
+                    raise ValueError(f"note_torch: для этого checkpoint выберите {', '.join(use)}")
+            if series_t and series_t not in use:
+                raise ValueError(f"note_torch: {series_t} отсутствует в checkpoint")
             frames = self._load_ohlcv_frames(use, lookback_days=max(lookback_days, 200), panel_cap=12000)
-            tickers_ok, scores, meta = score_ohlcv_panel(frames, ckpt=ckpt)
-            rows = []
-            for t, sc in zip(tickers_ok, scores):
-                rows.append(
-                    {
-                        "ticker": t,
-                        "score": float(sc),
-                        "atr_pct": 0.01,
-                        "close": float(frames[t]["close"].iloc[-1]) if t in frames else None,
-                        "time": None,
-                    }
-                )
+            now = pd.Timestamp.now(tz="UTC")
+            tickers_ok, scores, meta = score_ohlcv_panel(frames, ckpt=ckpt, checkpoint=blob, as_of=now)
+            rows = [
+                {"ticker": t, "score": float(score), "atr_pct": meta["atr_pct"][t],
+                 "close": meta["prices"][t], "time": meta["time"]}
+                for t, score in zip(tickers_ok, scores, strict=True)
+            ]
             return {
                 "ok": True,
                 "signal": sid,
                 "model": str(ckpt),
+                "model_path": str(ckpt),
+                "scored_at": now.timestamp(),
                 "n": len(rows),
                 "rows": rows,
                 "series": [],
@@ -566,6 +584,10 @@ class AutoLiveEngine:
             raise RuntimeError("нужно ≥2 тикера для кросс-секции")
 
         frames = self._load_feature_frames(use, lookback_days=lookback_days, panel_cap=panel_cap)
+        if tickers is not None:
+            missing = [t for t in use if t not in frames]
+            if missing:
+                raise RuntimeError(f"нет признаков для выбранных тикеров: {', '.join(missing)}")
         if len(frames) < 2:
             raise RuntimeError("мало тикеров с фичами (≥2)")
 
@@ -664,6 +686,9 @@ class AutoLiveEngine:
         """Score → PortfolioEngine weights → целевые лоты / дельты."""
         cfg = _merge_signal_portfolio(signal, portfolio_cfg)
         sid = str(cfg.get("signal") or signal or self.signal or "alpha")
+        note_snapshot = sid == "note_torch"
+        if note_snapshot:
+            self.last_proposal = None
         scored = self.score(
             model_path=model_path,
             tickers=tickers,
@@ -672,7 +697,8 @@ class AutoLiveEngine:
         )
         rows = scored["rows"]
         tickers_u = [r["ticker"] for r in rows]
-        proba = np.asarray([r["score"] for r in rows], dtype=np.float64)
+        signals = np.asarray([r["score"] for r in rows], dtype=np.float64)
+        proba = (signals + 1.0) / 2.0 if note_snapshot else signals
         atr = np.asarray([r["atr_pct"] for r in rows], dtype=np.float64)
 
         use_auto_lev = self.auto_leverage if auto_leverage is None else bool(auto_leverage)
@@ -737,6 +763,8 @@ class AutoLiveEngine:
             discounts=disc,
             bar_hour=bar_hour,
         )
+        if note_snapshot:
+            w = np.where(w * signals > 0.0, w, 0.0)
         weights = {t: float(w[i]) for i, t in enumerate(tickers_u)}
         self.last_weights = weights
 
@@ -832,7 +860,7 @@ class AutoLiveEngine:
                     {
                         "ticker": t,
                         "weight": round(wt, 6),
-                        "score": float(proba[i]),
+                        "score": float(signals[i]),
                         "error": "no_price",
                     }
                 )
@@ -849,7 +877,7 @@ class AutoLiveEngine:
             row_t = {
                 "ticker": t,
                 "weight": round(wt, 6),
-                "score": round(float(proba[i]), 6),
+                "score": round(float(signals[i]), 6),
                 "price": round(price, 6),
                 "lot": lot,
                 "lot_cost": round(lot_cost, 2),
@@ -860,7 +888,7 @@ class AutoLiveEngine:
                 "notional": round(abs(delta_lots) * lot_cost, 2),
             }
             targets.append(row_t)
-            if delta_lots == 0:
+            if delta_lots == 0 or note_snapshot:
                 continue
             side = "buy" if delta_lots > 0 else "sell"
             # не покупаем, если маржа 1 лота не влезает в кэш (с учётом плеча)
@@ -899,6 +927,8 @@ class AutoLiveEngine:
                 "weight_mode": eng.weight_mode,
                 "topk_long": eng.topk_long,
                 "topk_short": eng.topk_short,
+                "rebalance_every": eng.rebalance_every,
+                "use_meta_size": eng.use_meta_size,
                 "equal_weight": eng.equal_weight,
                 "signal": sid,
             },
@@ -910,8 +940,15 @@ class AutoLiveEngine:
             "scored_at": scored["scored_at"],
             "note": "quantity в orders — лоты BCS. Плечо влияет на маржу virtual и gross весов.",
         }
+        if note_snapshot:
+            proposal["score_meta"] = scored["meta"]
+            proposal["execution_supported"] = False
+            proposal["note"] = _NOTE_SNAPSHOT_ONLY
+            self.last_scores = dict(zip(tickers_u, signals.tolist(), strict=True))
+            self.last_run_at = scored["scored_at"]
+        else:
+            self._write_live_trace(proposal, tickers_u, weights)
         self.last_proposal = proposal
-        self._write_live_trace(proposal, tickers_u, weights)
         return proposal
 
     def _write_live_trace(

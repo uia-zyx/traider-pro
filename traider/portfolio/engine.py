@@ -211,10 +211,10 @@ class PortfolioEngine:
             return w
 
         if self.rank_mode:
-            # Percentile ranks within the bar (1 = best)
-            order_all = np.argsort(p)
-            cs = np.empty(n, dtype=np.float64)
-            cs[order_all] = np.linspace(0.0, 1.0, n, endpoint=True)
+            if n < 2 or np.ptp(p) <= 1e-12:
+                return np.zeros(n, dtype=np.float64)
+            # Give tied scores the same percentile regardless of instrument order.
+            cs = (pd.Series(p).rank().to_numpy() - 1.0) / (n - 1)
             long_keep = (prev > 0) & (cs >= max(0.5, self.min_cs_pct - 0.15))
             long_new = cs >= float(self.min_cs_pct)
             long_mask = long_keep | long_new
@@ -232,9 +232,6 @@ class PortfolioEngine:
         short_mask = np.zeros(n, dtype=bool)
         if self.allow_short and self.topk_short > 0:
             if self.rank_mode:
-                order_all = np.argsort(p)
-                cs = np.empty(n, dtype=np.float64)
-                cs[order_all] = np.linspace(0.0, 1.0, n, endpoint=True)
                 if self.sticky:
                     short_keep = (prev < 0) & (
                         cs <= 1.0 - max(0.5, float(self.min_cs_pct) - 0.15)
@@ -638,11 +635,21 @@ def backtest_alpha_portfolio(
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         pd.DataFrame({"time": times, "equity": equity}).to_parquet(out / "equity.parquet")
-        if trade_rows:
-            pd.DataFrame(trade_rows).to_parquet(out / "trades.parquet")
-            pd.DataFrame(trade_rows).to_csv(out / "trades.csv", index=False)
-        if weight_rows:
-            pd.DataFrame(weight_rows).to_parquet(out / "weights.parquet")
+        trade_parquet = out / "trades.parquet"
+        trade_csv = out / "trades.csv"
+        if trade_rows or trade_parquet.exists() or trade_csv.exists():
+            trades_frame = pd.DataFrame(
+                trade_rows,
+                columns=["time", "step", "ticker", "side", "qty", "price", "score", "weight", "shares", "equity", "fees"],
+            )
+            trades_frame.to_parquet(trade_parquet)
+            trades_frame.to_csv(trade_csv, index=False)
+        weights_path = out / "weights.parquet"
+        if weight_rows or weights_path.exists():
+            weight_columns = ["time", "step", "equity"] + [
+                f"{prefix}_{ticker}" for ticker in tickers for prefix in ("w", "s")
+            ]
+            pd.DataFrame(weight_rows, columns=weight_columns).to_parquet(weights_path)
         (out / "metrics.json").write_text(
             __import__("json").dumps(metrics, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",

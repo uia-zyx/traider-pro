@@ -2520,9 +2520,9 @@ onBeforeUnmount(() => {
             class="px-0.5"
             :fold-rets="labQuality?.charts.fold_rets || []"
             :fold-tags="labQuality?.charts.fold_tags || []"
+            :fold-times="labQuality?.charts.fold_times"
             :fold-sharpes="labQuality?.charts.fold_sharpes || []"
-            :mean-sharpe="labQuality?.summary.mean_sharpe"
-            :blend-sharpe="labQuality?.summary.blend_sharpe"
+            :oos-sharpe="labQuality?.summary.oos_sharpe"
             :height="chartHeight"
           />
           <div v-else class="space-y-3 px-1 py-1" data-testid="llm-pane">

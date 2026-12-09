@@ -200,9 +200,12 @@ class BcsLiveSession:
         self.connected_at = time.time()
         if tickers:
             try:
-                self.subscribe_order_book(tickers[:20])
+                self.subscribe_order_book(tickers)
             except Exception as e:
                 log.warning("subscribe on connect: %s", e)
+        elif watch_tickers is not None:
+            self.feed.stop()
+            self.watch_tickers = []
         # Virtual: без блокирующего BCS (discounts/auth). Real: кэш или быстрый refresh.
         if trading_mode == "real":
             try:

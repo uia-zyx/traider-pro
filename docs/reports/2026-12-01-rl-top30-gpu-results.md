@@ -1,5 +1,7 @@
 # RL top-30 GPU sweep — results
 
+> Исторический отчёт. Для текущих результатов и команд см. [индекс документации](../README.md).
+
 Stamp: `20261130_180357`. Device: CUDA (RTX 4060). Agents: 60 (2 × 30). Scale: 0.25.
 
 ## Headline

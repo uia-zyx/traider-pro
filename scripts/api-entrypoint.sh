@@ -11,9 +11,12 @@ if ! "$PY" -c "import fastapi, uvicorn" 2>/dev/null; then
   exit 1
 fi
 
-# --reload picks up ./traider volume edits without container recreate
-exec "$PY" -m uvicorn traider.api.app:app \
-  --host "${API_HOST:-0.0.0.0}" \
-  --port "${API_PORT:-8000}" \
-  --reload \
-  --reload-dir /app/traider
+uvicorn_args=(
+  traider.api.app:app
+  --host "${API_HOST:-0.0.0.0}"
+  --port "${API_PORT:-8000}"
+)
+if [[ "${API_RELOAD:-0}" == "1" ]]; then
+  uvicorn_args+=(--reload --reload-dir /app/traider)
+fi
+exec "$PY" -m uvicorn "${uvicorn_args[@]}"

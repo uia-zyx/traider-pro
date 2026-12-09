@@ -1,16 +1,24 @@
 """Platform preferences persisted on the server (shared across clients)."""
 from __future__ import annotations
 
-import json
-import os
+import math
+import threading
 import time
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from traider.data.runtime_state import (
+    PLATFORM_PREFS,
+    read_json_object,
+    resolve_state_path,
+    state_path,
+    write_json_atomic,
+)
+
 router = APIRouter(prefix="/prefs", tags=["prefs"])
+_prefs_lock = threading.Lock()
 
 DEFAULT_PREFS: dict[str, Any] = {
     "watch_tickers": ["SBER", "GAZP", "LKOH", "YDEX"],
@@ -35,14 +43,6 @@ DEFAULT_PREFS: dict[str, Any] = {
 }
 
 
-def _prefs_path() -> Path:
-    root = Path(os.environ.get("APP_ROOT") or Path.cwd())
-    cfg = root / "configs" / "platform_prefs.json"
-    if cfg.parent.exists() or not (root / "data").exists():
-        return cfg
-    return root / "data" / "platform_prefs.json"
-
-
 def _normalize(raw: dict[str, Any] | None) -> dict[str, Any]:
     out = dict(DEFAULT_PREFS)
     if not isinstance(raw, dict):
@@ -61,12 +61,9 @@ def _normalize(raw: dict[str, Any] | None) -> dict[str, Any]:
             rows.append(t)
         return rows
 
-    watch = _tickers(raw.get("watch_tickers"))
-    trade = _tickers(raw.get("trade_tickers"))
-    if watch:
-        out["watch_tickers"] = watch
-    if trade:
-        out["trade_tickers"] = trade
+    for key in ("watch_tickers", "trade_tickers"):
+        if isinstance(raw.get(key), list):
+            out[key] = _tickers(raw[key])
     try:
         lev = float(raw.get("default_leverage", out["default_leverage"]))
         out["default_leverage"] = max(1.0, min(20.0, lev))
@@ -74,7 +71,7 @@ def _normalize(raw: dict[str, Any] | None) -> dict[str, Any]:
         pass
     try:
         cash = float(raw.get("virtual_cash", out["virtual_cash"]))
-        if cash > 0:
+        if math.isfinite(cash) and cash > 0:
             out["virtual_cash"] = cash
     except (TypeError, ValueError):
         pass
@@ -98,22 +95,15 @@ def _normalize(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def load_prefs() -> dict[str, Any]:
-    path = _prefs_path()
-    if not path.exists():
-        return _normalize(None)
-    try:
-        return _normalize(json.loads(path.read_text(encoding="utf-8")))
-    except Exception:
-        return _normalize(None)
+    return _normalize(read_json_object(resolve_state_path(PLATFORM_PREFS)))
 
 
-def save_prefs(data: dict[str, Any]) -> dict[str, Any]:
-    path = _prefs_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    cleaned = _normalize(data)
-    cleaned["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return cleaned
+def update_prefs(patch: dict[str, Any]) -> dict[str, Any]:
+    with _prefs_lock:
+        cleaned = _normalize({**load_prefs(), **patch})
+        cleaned["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        write_json_atomic(state_path(PLATFORM_PREFS), cleaned)
+        return cleaned
 
 
 class PrefsBody(BaseModel):
@@ -130,15 +120,13 @@ class PrefsBody(BaseModel):
 @router.get("/platform")
 def get_platform_prefs() -> dict[str, Any]:
     prefs = load_prefs()
-    prefs["path"] = str(_prefs_path())
+    prefs["path"] = str(resolve_state_path(PLATFORM_PREFS))
     return prefs
 
 
 @router.put("/platform")
 def put_platform_prefs(body: PrefsBody) -> dict[str, Any]:
-    cur = load_prefs()
     patch = body.model_dump(exclude_none=True)
     if not patch:
         raise HTTPException(status_code=400, detail="пустой запрос")
-    cur.update(patch)
-    return save_prefs(cur)
+    return update_prefs(patch)

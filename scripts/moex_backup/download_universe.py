@@ -15,11 +15,13 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import sqlite3
 import sys
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -29,21 +31,17 @@ import requests
 _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
-if str(Path(__file__).resolve().parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from tickers import DATE_FROM, INTERVALS, TICKERS  # noqa: E402
+from scripts.moex_backup.tickers import DATE_FROM, INTERVALS, TICKERS  # noqa: E402
 
-ISS_CANDLES = (
-    "https://iss.moex.com/iss/engines/stock/markets/shares/"
-    "securities/{security}/candles.json"
-)
+ISS_SHARES = "https://iss.moex.com/iss/engines/stock/markets/shares"
+SYMBOL_PATTERN = re.compile(r"[A-Z0-9][A-Z0-9_.-]{0,31}")
 PAGE_SLEEP = 0.08
 TICKER_SLEEP = 0.25
 
 
-def _out_dir() -> Path:
-    d = _ROOT / "data" / "moex_universe_backup"
+def _out_dir(data_dir: Path) -> Path:
+    d = data_dir / "moex_universe_backup"
     (d / "parquet").mkdir(parents=True, exist_ok=True)
     return d
 
@@ -54,12 +52,16 @@ def fetch_candles(
     date_from: str,
     date_till: str,
     session: requests.Session,
+    *,
+    board: str | None = None,
 ) -> pd.DataFrame:
+    market = f"{ISS_SHARES}/boards/{board}" if board else ISS_SHARES
+    url = f"{market}/securities/{security}/candles.json"
     rows: list[dict] = []
     start = 0
     while True:
         r = session.get(
-            ISS_CANDLES.format(security=security),
+            url,
             params={
                 "from": date_from,
                 "till": date_till,
@@ -73,7 +75,10 @@ def fetch_candles(
         cols, data = block.get("columns", []), block.get("data", [])
         if not data:
             break
-        rows.extend(dict(zip(cols, row)) for row in data)
+        page = [dict(zip(cols, row, strict=True)) for row in data]
+        if rows and page[0]["begin"] <= rows[-1]["begin"]:
+            raise ValueError(f"{security} ISS pagination repeated or returned out-of-order candles")
+        rows.extend(page)
         if len(data) < 500:
             break
         start += len(data)
@@ -96,9 +101,11 @@ def resolve_ticker(
     date_from: str,
     date_till: str,
     session: requests.Session,
+    *,
+    board: str | None = None,
 ) -> tuple[str, pd.DataFrame]:
     for sec in (primary, *aliases):
-        df = fetch_candles(sec, interval, date_from, date_till, session)
+        df = fetch_candles(sec, interval, date_from, date_till, session, board=board)
         if not df.empty:
             return sec, df
     return primary, pd.DataFrame()
@@ -259,6 +266,9 @@ def write_manifest(out: Path, conn: sqlite3.Connection) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="MOEX universe OHLCV backup")
     parser.add_argument("--force", action="store_true", help="перекачать даже если parquet есть")
+    parser.add_argument("--data-dir", type=Path, default=Path(os.environ.get("DATA_DIR", _ROOT / "data")))
+    parser.add_argument("--tickers", help="тикеры через запятую (по умолчанию список из tickers.py)")
+    parser.add_argument("--board", type=str.upper, help="режим торгов ISS, например TQBR")
     parser.add_argument("--from", dest="date_from", default=DATE_FROM)
     parser.add_argument(
         "--till",
@@ -272,31 +282,47 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    interval_codes = [int(x.strip()) for x in args.intervals.split(",") if x.strip()]
-    for code in interval_codes:
-        if code not in INTERVALS:
-            raise SystemExit(f"Неизвестный interval={code}, доступны {list(INTERVALS)}")
+    try:
+        start_date, end_date = date.fromisoformat(args.date_from), date.fromisoformat(args.date_till)
+        interval_codes = list(dict.fromkeys(int(x.strip()) for x in args.intervals.split(",") if x.strip()))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if start_date > end_date:
+        parser.error("--from должен быть раньше или совпадать с --till")
+    args.date_from, args.date_till = start_date.isoformat(), end_date.isoformat()
+    if not interval_codes or set(interval_codes) - INTERVALS.keys():
+        parser.error(f"--intervals должен содержать один из кодов {list(INTERVALS)}")
+    if args.board is not None and not SYMBOL_PATTERN.fullmatch(args.board):
+        parser.error("--board должен содержать корректный код режима торгов")
 
-    out = _out_dir()
+    tickers = TICKERS
+    if args.tickers is not None:
+        symbols = list(dict.fromkeys(item.strip().upper() for item in args.tickers.split(",") if item.strip()))
+        if not symbols or any(not SYMBOL_PATTERN.fullmatch(symbol) for symbol in symbols):
+            parser.error("--tickers должен содержать корректные биржевые тикеры")
+        registered = {row[0]: row for row in TICKERS}
+        tickers = [registered.get(symbol, (symbol, "custom", symbol, ())) for symbol in symbols]
+
+    out = _out_dir(args.data_dir)
     db_path = out / "moex_universe.sqlite"
     err_log = out / "errors.log"
     conn = init_sqlite(db_path)
 
-    total = len(TICKERS) * len(interval_codes)
+    total = len(tickers) * len(interval_codes)
     done = 0
     ok_n = 0
     skip_n = 0
     fail_n = 0
 
     print(
-        f"[START] tickers={len(TICKERS)} intervals={interval_codes} "
+        f"[START] tickers={len(tickers)} intervals={interval_codes} board={args.board or 'default'} "
         f"range=[{args.date_from}..{args.date_till}] out={out}",
         flush=True,
     )
 
     with requests.Session() as session, err_log.open("a", encoding="utf-8") as elog:
         session.headers.update({"User-Agent": "traider_pro-moex-backup/1.0"})
-        for ticker, category, name, aliases in TICKERS:
+        for ticker, category, name, aliases in tickers:
             for code in interval_codes:
                 done += 1
                 tag = INTERVALS[code]
@@ -305,29 +331,33 @@ def main() -> int:
 
                 if pq.exists() and not args.force:
                     try:
-                        existing = pd.read_parquet(pq)
-                        n = len(existing)
+                        existing = pd.read_parquet(pq, columns=["begin"])
+                        observed = pd.to_datetime(existing["begin"]).dropna()
+                        if observed.empty:
+                            raise ValueError("archive contains no valid timestamps")
+                        if not conn.execute(
+                            "SELECT 1 FROM download_meta WHERE ticker = ? AND interval_tag = ?",
+                            (ticker, tag),
+                        ).fetchone():
+                            write_meta(
+                                conn, ticker, tag, ticker, category, name, len(existing),
+                                observed.min().date().isoformat(),
+                                observed.max().date().isoformat(),
+                                "existing_archive",
+                            )
                         skip_n += 1
-                        write_meta(
-                            conn,
-                            ticker,
-                            tag,
-                            ticker,
-                            category,
-                            name,
-                            n,
-                            args.date_from,
-                            args.date_till,
-                            "skipped_exists",
+                        print(
+                            f"{prefix} SKIP exists rows={len(existing)} "
+                            f"[{observed.min()} .. {observed.max()}]",
+                            flush=True,
                         )
-                        print(f"{prefix} SKIP exists rows={n}", flush=True)
                         continue
                     except Exception as exc:  # noqa: BLE001
                         print(f"{prefix} broken parquet, re-download: {exc}", flush=True)
 
                 try:
                     resolved, df = resolve_ticker(
-                        ticker, aliases, code, args.date_from, args.date_till, session
+                        ticker, aliases, code, args.date_from, args.date_till, session, board=args.board
                     )
                     if df.empty:
                         fail_n += 1

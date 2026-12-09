@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from traider.api.lab_quality import load_lab_quality, readiness_score
 
 
@@ -83,11 +85,12 @@ def test_load_lab_quality_from_artifacts(tmp_path: Path, monkeypatch):
     )
 
     q = load_lab_quality()
-    assert q["architecture"] == "rank_alpha_z_sigma_blend"
+    assert q["architecture"] == "rank_alpha_z_sigma"
     assert q["summary"]["n_folds"] == 2
     assert q["summary"]["blend_sharpe"] == 1.62
     assert q["summary"]["blend_criterion"] is True
-    assert q["summary"]["score_basis"] == "alpha_wf"
+    assert q["summary"]["blend_scope"] == "legacy_research"
+    assert q["summary"]["score_basis"] == "legacy_research"
     assert q["summary"]["target_status"] == "unverified"
     assert len(q["charts"]["fold_sharpes"]) == 2
     assert q["charts"]["fold_tags"] == ["2024-01", "2024-02"]
@@ -96,20 +99,96 @@ def test_load_lab_quality_from_artifacts(tmp_path: Path, monkeypatch):
     assert q["model_path"] and q["model_path"].endswith("alpha_rank_v3_vol.joblib")
 
 
-def test_target_reads_pooled_oos_and_requires_coverage(tmp_path):
-    path = tmp_path / "nested_wf_rank" / "latest.json"
-    path.parent.mkdir()
-    report = {
-        "pooled_oos_sharpe": 5.4, "mean_sharpe": 19.0, "n_oos_days": 59,
-        "n_oos_trades": 38, "n_valid_folds": 3,
+@pytest.fixture
+def protocol_report():
+    dates = ["2024-12-01", "2025-01-01", "2025-02-01", "2025-03-01", "2025-04-01"]
+    return {
+        "pooled_oos_sharpe": 5.4,
+        "mean_sharpe": 19.0,
+        "n_oos_days": 60,
+        "n_oos_trades": 36,
+        "n_valid_folds": 3,
+        "n_folds": 3,
+        "protocol": {
+            "version": "nested_label_end_v1",
+            "model_fit": "past_observable_labels_only",
+            "allocation_selection": "validation_net_sharpe_minus_twice_drawdown",
+            "test_folds": "non_overlapping",
+            "execution": "next_open_previous_completed_bar_liquidity",
+            "terminal_cost": "reserved_on_final_open_positions",
+            "sharpe_frequency": "daily",
+            "sharpe_periods_per_year": 252,
+            "risk_free_rate": 0.0,
+        },
+        "folds": [
+            {
+                "fold": i,
+                "train_start": "2023-01-01",
+                "train_end": dates[i],
+                "val_start": dates[i],
+                "val_end": dates[i + 1],
+                "test_start": dates[i + 1],
+                "test_end": dates[i + 2],
+                "horizon_fits": [{"horizon": 54, "n_train": 2_000, "train_label_end": "2024-11-29"}],
+                "ret": 0.03,
+                "sharpe": 5.4,
+                "max_dd": -0.02,
+                "test_rank_ic": 0.04,
+                "n_days": 20,
+                "n_trades": 12,
+            }
+            for i in range(3)
+        ],
     }
 
-    def summary():
-        path.write_text(json.dumps(report), encoding="utf-8")
-        return load_lab_quality(log_root=tmp_path, checkpoint_dir=tmp_path)["summary"]
 
-    assert summary()["target_status"] == "unverified"
+def _save_report(logs: Path, report: dict, filename: str = "latest.json") -> dict:
+    path = logs / "nested_wf_rank" / filename
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(report), encoding="utf-8")
+    return load_lab_quality(log_root=logs, checkpoint_dir=logs)
+
+
+def test_target_reads_pooled_oos_and_requires_coverage(tmp_path, protocol_report):
+    report = protocol_report
+    report["n_oos_days"] = 59
+    report["folds"][0]["n_days"] = 19
+    quality = _save_report(tmp_path, report)
+    assert quality["summary"]["target_status"] == "unverified"
+    assert quality["summary"]["oos_sharpe"] == 5.4
+    assert quality["readiness"]["score"] == 0
+
     report["n_oos_days"] = 60
-    assert summary()["target_status"] == "reached"
+    report["folds"][0]["n_days"] = 20
+    assert _save_report(tmp_path, report)["summary"]["target_status"] == "reached"
     report["pooled_oos_sharpe"] = 4.9
-    assert summary()["target_status"] == "below"
+    assert _save_report(tmp_path, report)["summary"]["target_status"] == "below"
+
+
+@pytest.mark.parametrize("defect", ["wrong_execution", "overlap", "future_label", "coverage_mismatch", "legacy"])
+def test_target_rejects_bad_evidence(tmp_path, protocol_report, defect):
+    report = protocol_report
+    if defect == "wrong_execution":
+        report["protocol"]["execution"] = "same_close"
+    elif defect == "overlap":
+        report["folds"][0]["test_end"] = "2025-02-02"
+    elif defect == "future_label":
+        report["folds"][0]["horizon_fits"][0]["train_label_end"] = report["folds"][0]["val_start"]
+    elif defect == "coverage_mismatch":
+        report["n_oos_trades"] = 37
+    elif defect == "legacy":
+        report.pop("protocol")
+    report["trailing_year"] = {"ret": 6.0, "max_dd": 0.0}
+    summary = _save_report(tmp_path, report)["summary"]
+    assert summary["oos_sharpe"] is None
+    assert summary["trailing_year"] is None
+    assert summary["target_status"] == "unverified"
+
+
+def test_stale_fallback_never_certifies_target_or_shifts_chart_labels(tmp_path, protocol_report):
+    protocol_report["folds"][1]["test_rank_ic"] = None
+    quality = _save_report(tmp_path, protocol_report, "full.json")
+    assert quality["summary"]["oos_sharpe"] is None
+    assert quality["summary"]["target_status"] == "unverified"
+    assert quality["charts"]["fold_tags"] == ["2025-01", "2025-03"]
+    assert len(quality["charts"]["fold_times"]) == len(quality["charts"]["fold_sharpes"]) == 2

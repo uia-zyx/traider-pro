@@ -7,15 +7,15 @@ import { formatSharpe } from "@/lib/labQuality"
 const props = defineProps<{
   foldRets: number[]
   foldTags?: string[]
+  foldTimes?: number[]
   foldSharpes?: number[]
-  meanSharpe?: number | null
-  blendSharpe?: number | null
+  oosSharpe?: number | null
   height?: number
 }>()
 
 const h = computed(() => props.height ?? 220)
 
-/** Cumulative equity from monthly WF returns (start = 1.0). */
+/** Cumulative equity from sequential test periods (start = 1.0). */
 const equity = computed(() => {
   let e = 1
   return (props.foldRets || []).map((r) => {
@@ -25,22 +25,11 @@ const equity = computed(() => {
   })
 })
 
-const times = computed(() =>
-  (props.foldTags || []).map((tag, i) => {
-    const raw = tag.length === 7 ? `${tag}-01T00:00:00Z` : tag
-    const ms = Date.parse(raw)
-    return Number.isFinite(ms) ? Math.floor(ms / 1000) : i + 1
-  }),
-)
-
 const tip = computed(() => {
-  const blend = props.blendSharpe
-  const mean = props.meanSharpe
-  if (blend != null && Number.isFinite(blend)) {
-    return `Blend Sharpe ${formatSharpe(blend)}${mean != null ? ` · alpha ${formatSharpe(mean)}` : ""}`
+  if (props.oosSharpe != null && Number.isFinite(props.oosSharpe)) {
+    return `Sharpe Alpha вне обучения ${formatSharpe(props.oosSharpe)}`
   }
-  if (mean != null && Number.isFinite(mean)) return `WF Sharpe ${formatSharpe(mean)}`
-  return "Кривая накопленной доходности по тестовым месяцам nested WF"
+  return "Историческая кривая walk-forward"
 })
 </script>
 
@@ -50,7 +39,7 @@ const tip = computed(() => {
     <EquityChart
       v-if="equity.length"
       :equity="equity"
-      :times="times.length === equity.length ? times : undefined"
+      :times="foldTimes?.length === equity.length ? foldTimes : undefined"
       :height="Math.max(140, h - (foldSharpes?.length ? 90 : 0))"
       line-color="#0d9488"
     />
@@ -59,7 +48,7 @@ const tip = computed(() => {
     </p>
     <div v-if="foldSharpes?.length">
       <p class="mb-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">
-        Sharpe по месяцам
+        Sharpe по периодам
       </p>
       <BarStripChart
         :values="foldSharpes"

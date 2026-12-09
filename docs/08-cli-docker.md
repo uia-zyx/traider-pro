@@ -1,78 +1,49 @@
 # CLI и Docker
 
-## CLI (`traider`)
+Команда `traider` устанавливается из `pyproject.toml`. Её эквивалент — `python -m traider.cli`. Список аргументов можно проверить через `traider <команда> --help`.
 
-Устанавливается entrypoint из `pyproject.toml`.
-
-### train
+## Alpha и оценка
 
 ```bash
-traider train -c configs/train_default.json
-traider train -c configs/train_short.json
-traider train --tickers SBER,YDEX,LKOH,MTLR --training-time 30m
-traider train --tickers SBER,GAZP --timesteps 200000 --force-data
+traider screen-universe
+traider build-features -c configs/alpha.json
+traider train-alpha-rank -c configs/alpha.json
+traider nested-wf-rank -c configs/alpha.json
+traider backtest-alpha -c configs/alpha.json \
+  --model checkpoints/alpha/alpha_rank_v3_vol.joblib
 ```
 
-| Флаг | Описание |
-|---|---|
-| `-c / --config` | JSON job |
-| `--tickers` | CSV тикеров (если нет config) |
-| `--training-time` | `30m` / `2h` / `120000` |
-| `--timesteps` | явное число steps |
-| `--force-data` | пересобрать датасет |
+`train-alpha` обучает классификатор, `train-alpha --optuna` подбирает его параметры. `train-alpha-rank` строит регрессионный скор для ранжирования. `nested-wf-rank` по умолчанию сохраняет отчёт в `logs/nested_wf_rank/latest.json`. Типовой backtest создаёт отдельную папку под `logs/sims/`.
 
-### eval
+## RL
 
 ```bash
-traider eval --split sim
-traider eval -c configs/train_short.json --split val
+traider train-rl -c configs/rl_sber.json --agent qrdqn_bal
+traider train-rl-sweep -c configs/rl_top10.json
+traider backtest-rl --model checkpoints/rl/policy.zip
 ```
 
-### status
+Подставьте фактический путь к политике и сохраните рядом её метаданные. Дополнительный `-c` у команды backtest позволяет явно заменить параметры теста. Отчёт перебора и ZIP моделей сохраняются под `checkpoints/rl/`.
+
+## NoteTorch
 
 ```bash
-traider status
+python -m traider.models.note.cli --config experiments/study_note_torch_5/config.json
 ```
+
+Команда сохраняет чекпойнт, отчёт и кривую капитала в каталоге прогона. Для запуска с встроенным в SDK пресетом уберите аргумент `--config`.
 
 ## Docker Compose
 
-Два файла:
-
-| Файл | Сервисы |
-|---|---|
-| `docker-compose.train.yml` | `trainer`, `sim` (CLI / GPU) |
-| `docker-compose.web.yml` | `api`, `ui` (REST + Vue) |
-
-### Train / sim
-
-| Service | Команда | Профиль |
-|---|---|---|
-| `trainer` | `traider train` | default |
-| `sim` | `traider eval --split sim` | `sim` |
+Штатный образ включает CPU PyTorch и подходит для запуска без NVIDIA.
 
 ```bash
-docker compose -f docker-compose.train.yml build
-docker compose -f docker-compose.train.yml run --rm trainer traider train -c configs/train_short.json
-docker compose -f docker-compose.train.yml --profile sim run --rm sim
+docker build -t traider:latest .
+docker compose -f docker-compose.train.yml --profile alpha run --rm train-alpha-rank
+docker compose -f docker-compose.train.yml --profile eval run --rm nested-wf-rank
+docker compose -f docker-compose.train.yml --profile rl run --rm train-rl-smoke
 ```
 
-### API / UI
+Пробный RL-сервис запускает один короткий цикл на SBER и сохраняет отдельные артефакты в `checkpoints/rl_smoke/`. Для полного перебора используйте сервис `train-rl-sweep`.
 
-```bash
-docker compose -f docker-compose.web.yml up
-```
-
-Образ train/api: `traider:latest` (Python 3.11 + torch cu132 + `pip install -e .`).
-
-## Типичный цикл
-
-```bash
-# 1. короткий прогон
-docker compose -f docker-compose.train.yml run --rm trainer traider train -c configs/train_short.json
-
-# 2. симуляция отдельным контейнером
-docker compose -f docker-compose.train.yml --profile sim run --rm sim
-
-# 3. полный job из JSON
-docker compose -f docker-compose.train.yml run --rm trainer traider train -c configs/train_default.json
-```
+[Запуск API и UI](02-quickstart.md) использует тот же образ. `API_RELOAD=1` включает автоматический перезапуск API при изменениях исходников. Запускайте длительное обучение с обычным режимом `API_RELOAD=0`.

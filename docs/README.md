@@ -1,19 +1,25 @@
-# Документация traider
+# Документация Traider Pro
 
-MOEX multi-asset portfolio RL SDK: обучение PPO (Gymnasium + Stable-Baselines3), live-like симулятор брокера, JSON-джобы, CLI/Docker. Задел под REST API и LiveBroker.
+| Документ | Что описано |
+| --- | --- |
+| [Быстрый старт](02-quickstart.md) | Установка, интерфейс, первая проверка |
+| [Архитектура](01-overview.md) | Пакеты и потоки данных |
+| [Конфигурации и задания](03-json-job.md) | JSON для CLI и API |
+| [Python API](04-sdk-api.md) | Вызов движка, обучения и оценки из кода |
+| [SDK обучения](training-sdk.md) | Контракт алгоритма, установка расширения, CLI и UI |
+| [Брокеры и исполнение](05-broker.md) | SimBroker, виртуальный портфель и БКС |
+| [Среда RL](06-env-strategy.md) | Наблюдения, действия, вознаграждение |
+| [Данные](07-data.md) | Загрузка свечей MOEX и кэш |
+| [CLI и Docker](08-cli-docker.md) | Команды, сервисы и артефакты |
+| [Метрики](09-metrics.md) | Правила оценки и сравнения |
+| [HTTP API и UI](11-api-ui.md) | Маршруты, задания и журнал |
 
-| Документ | О чём |
-|---|---|
-| [01-overview.md](01-overview.md) | Архитектура, модули, поток данных |
-| [02-quickstart.md](02-quickstart.md) | Установка, первый train/eval |
-| [03-json-job.md](03-json-job.md) | JSON обучения: акции + время |
-| [04-sdk-api.md](04-sdk-api.md) | Python API: Trainer, Universe, Config |
-| [05-broker.md](05-broker.md) | SimBroker / будущий LiveBroker |
-| [06-env-strategy.md](06-env-strategy.md) | PortfolioEnv, reward, trend-lock |
-| [07-data.md](07-data.md) | MOEX, фичи, кэш, сплиты |
-| [08-cli-docker.md](08-cli-docker.md) | CLI и Docker Compose |
-| [09-metrics.md](09-metrics.md) | Метрики, sim vs train, ограничения |
-| [10-roadmap.md](10-roadmap.md) | REST, 30+ акций, live |
-| [11-api-ui.md](11-api-ui.md) | FastAPI + Vue UI |
+## Рыночные проверки
 
-Корень репозитория: краткий [README.md](../README.md).
+- [Сводка проверки обучения](reports/2026-12-09-trading-research.md)
+- [Воспроизводимое сравнение торговых подходов](reports/2026-12-09-policy-benchmark.md)
+- [Сравнение версий NoteTorch](reports/2026-12-09-notetorch-ab.md)
+
+## Архив
+
+[Первоначальный план](10-roadmap.md), [спецификации и планы](superpowers/) и [отчёты за ноябрь и начало декабря](reports/) сохраняют контекст прежних реализаций. Для запуска текущей версии используйте инструкции в таблице.

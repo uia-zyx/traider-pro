@@ -1,6 +1,4 @@
-# Train / eval jobs — образ traider:latest (alpha+api).
-# Сборка:  docker compose -f docker-compose.train.yml build
-# Alpha:   docker compose -f docker-compose.train.yml --profile alpha run --rm train-alpha
+# Train / eval jobs in the CPU-enabled traider:latest image.
 
 x-traider: &traider
   image: traider:latest
@@ -20,16 +18,6 @@ x-traider: &traider
     CHECKPOINT_DIR: /app/checkpoints
     LOG_DIR: /app/logs/traider
     PYTHONPATH: /app
-    NVIDIA_VISIBLE_DEVICES: all
-    NVIDIA_DRIVER_CAPABILITIES: compute,utility
-  deploy:
-    resources:
-      reservations:
-        devices:
-          - driver: nvidia
-            count: all
-            capabilities: [gpu]
-  ipc: host
 
 services:
   screen-universe:
@@ -66,6 +54,16 @@ services:
         "--out-dir",
         "/app/checkpoints/alpha",
       ]
+
+  train-alpha-rank:
+    <<: *traider
+    profiles: ["alpha"]
+    command: ["traider", "train-alpha-rank", "-c", "/app/configs/alpha.json"]
+
+  nested-wf-rank:
+    <<: *traider
+    profiles: ["alpha", "eval"]
+    command: ["traider", "nested-wf-rank", "-c", "/app/configs/alpha.json"]
 
   train-alpha-optuna:
     <<: *traider
@@ -127,9 +125,11 @@ services:
         "traider",
         "train-rl-sweep",
         "-c",
-        "/app/configs/rl_top30.json",
+        "/app/configs/rl_sber.json",
         "--out-dir",
-        "/app/checkpoints/rl",
+        "/app/checkpoints/rl_smoke",
+        "--n-models",
+        "1",
         "--timesteps-scale",
-        "0.15",
+        "0.01",
       ]

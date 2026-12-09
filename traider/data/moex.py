@@ -326,14 +326,14 @@ def fetch_candles(security: str, interval: int, date_from: str, date_till: str) 
 def load_backup_ohlcv(
     ticker: str, data_dir: Path, *, interval: int = 10
 ) -> pd.DataFrame | None:
-    """Load local parquet backup. ``interval`` selects ``{ticker}_{interval}m.parquet``.
-
-    No silent fallback across bar sizes (1m vs 10m) — callers must fetch the
-    matching native base when the file is missing.
-    """
+    """Load the requested ISS interval from a local Parquet archive."""
     iv = int(interval)
-    path = data_dir / "moex_universe_backup" / "parquet" / f"{ticker}_{iv}m.parquet"
-    if not path.exists():
+    root = data_dir / "moex_universe_backup" / "parquet"
+    path = root / f"{ticker}_{iv}m.parquet"
+    legacy_tag = {60: "1h", 24: "1d"}.get(iv)
+    if not path.is_file() and legacy_tag is not None:
+        path = root / f"{ticker}_{legacy_tag}.parquet"
+    if not path.is_file():
         return None
     raw = pd.read_parquet(path)
     if "begin" in raw.columns:

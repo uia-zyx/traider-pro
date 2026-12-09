@@ -1,5 +1,7 @@
 # Plan execution results — 2026-12-03 (updated)
 
+> Исторический отчёт. Для текущих результатов и команд см. [индекс документации](../README.md).
+
 Docker-only. Holdout June–Dec 2026 remains burned.
 
 ## Headline
