@@ -39,6 +39,8 @@ class PortfolioEngine:
     fee_rate: float = 0.0003
     slippage: float = 0.0001
     max_bar_participation: float = 0.05
+    overnight_borrow_rate: float = 0.0
+    overnight_short_rate: float = 0.0
     max_w: float = 0.30
     pt: float = 0.05
     sl: float = 0.025
@@ -155,7 +157,7 @@ class PortfolioEngine:
                 use_meta=bool(self.use_meta_size),
                 meta_enter_th=float(self.meta_enter_th),
             )
-            return pipeline_weights(
+            w = pipeline_weights(
                 p,
                 np.clip(atr, 1e-6, None),
                 meta_proba=meta_proba if self.use_meta_size else None,
@@ -163,8 +165,11 @@ class PortfolioEngine:
                 max_rvol=float(max_rvol),
                 cfg=cfg,
             )
+            return w if self.allow_short else w.clip(min=0.0)
 
         if self.weight_mode == "z_sigma":
+            if not self.allow_short:
+                prev = prev.clip(min=0.0)
             if float(self.min_cs_score_std) > 0.0 and float(np.nanstd(p)) < float(
                 self.min_cs_score_std
             ):
@@ -187,7 +192,8 @@ class PortfolioEngine:
                 w = prev + step * (target - prev)
                 delta = w - prev
                 w = np.where(np.abs(delta) < float(self.weight_eps), prev, w)
-                w = w - float(np.mean(w))
+                if self.allow_short:
+                    w = w - float(np.mean(w))
                 g = float(np.sum(np.abs(w)))
                 if g > 1e-12:
                     w = w * (gross / g)
@@ -197,13 +203,11 @@ class PortfolioEngine:
                 mult = meta_size_multiplier(meta_proba, enter_th=self.meta_enter_th)
                 w = w * mult
                 alive = mult > 1e-12
-                if alive.any():
+                if self.allow_short and alive.any():
                     w = np.where(alive, w - float(np.mean(w[alive])), 0.0)
                     g = float(np.sum(np.abs(w)))
                     if g > 1e-12:
                         w = w * (gross / g)
-                else:
-                    w = np.zeros_like(w)
             return w
 
         if self.rank_mode:
@@ -380,12 +384,18 @@ def backtest_alpha_portfolio(
     engine: PortfolioEngine | None = None,
     out_dir: str | Path | None = None,
     meta_scores: dict[str, np.ndarray] | None = None,
+    include_equity_path: bool = False,
+    reserve_exit_cost: bool = False,
 ) -> dict[str, Any]:
-    """Event-driven backtest: scores aligned to frames, fill next open."""
+    """Backtest scored bars with next-open fills and lagged liquidity."""
     eng = engine or PortfolioEngine()
+    if not tickers:
+        raise ValueError("need at least one ticker")
     idx = None
     for t in tickers:
         ix = pd.DatetimeIndex(pd.to_datetime(frames[t].index))
+        if ix.hasnans or not ix.is_unique:
+            raise ValueError(f"{t}: require unique, valid bar timestamps")
         idx = ix if idx is None else idx.intersection(ix)
     idx = idx.sort_values()
     if idx is None or len(idx) < 10:
@@ -404,6 +414,9 @@ def backtest_alpha_portfolio(
         ],
         axis=1,
     )
+    if not np.all(np.isfinite(closes) & (closes > 0) & np.isfinite(opens) & (opens > 0)):
+        raise ValueError("backtest requires positive, finite open and close prices")
+
     vols = np.stack(
         [
             frames[t].reindex(idx)["volume"].to_numpy(np.float64)
@@ -427,11 +440,10 @@ def backtest_alpha_portfolio(
     score_mat = np.zeros((len(idx), n), dtype=np.float64)
     for j, t in enumerate(tickers):
         s = scores[t]
-        if len(s) == len(frames[t]):
-            ser = pd.Series(s, index=pd.DatetimeIndex(pd.to_datetime(frames[t].index)))
-            score_mat[:, j] = ser.reindex(idx).ffill().fillna(0.5).to_numpy()
-        else:
-            score_mat[:, j] = 0.5
+        if len(s) != len(frames[t]):
+            raise ValueError(f"{t}: score count does not match the bar count")
+        ser = pd.Series(s, index=pd.DatetimeIndex(pd.to_datetime(frames[t].index)))
+        score_mat[:, j] = ser.replace([np.inf, -np.inf], np.nan).reindex(idx).ffill().fillna(0.5).to_numpy()
 
     meta_mat: np.ndarray | None = None
     if meta_scores is not None and eng.use_meta_size:
@@ -463,28 +475,31 @@ def backtest_alpha_portfolio(
         margin_mode=eng.margin_mode,
         discounts=disc,
         margin_budget=float(eng.margin_budget),
+        overnight_borrow_rate=eng.overnight_borrow_rate,
+        overnight_short_rate=eng.overnight_short_rate,
     )
     broker.reset(initial_capital)
     eng.risk.reset()
-    # High-leverage books need a wider kill switch or they flatline early.
-    eff_lev = (
-        float(implied_leverage(float(np.min(disc)))) * float(eng.margin_budget)
-        if eng.margin_mode == "bcs_discount"
-        else float(eng.leverage)
-    )
-    if eff_lev >= 2.0:
-        eng.risk.kill_dd = max(float(eng.risk.kill_dd), 0.55)
+    eng.risk.on_equity(initial_capital)
     equity: list[float] = [initial_capital]
     times: list[int] = [int(pd.Timestamp(idx[0]).timestamp())]
     weight_rows: list[dict[str, Any]] = []
     trade_rows: list[dict[str, Any]] = []
     trades = 0
+    total_fees = 0.0
+    overnight_cost = 0.0
     target = np.zeros(n, dtype=np.float64)
     every = max(1, int(eng.rebalance_every))
     offset = int(eng.rebalance_offset) % every
+    session_dates = (idx.tz_convert("Europe/Moscow") if idx.tz is not None else idx).date
 
     for i in range(len(idx) - 1):
-        do_rebalance = ((i - offset) % every == 0) or i == 0
+        overnight_days = (session_dates[i + 1] - session_dates[i]).days
+        if overnight_days:
+            overnight_cost += broker.apply_overnight(closes[i], days=overnight_days)
+        do_rebalance = (
+            np.any(broker.shares) if eng.risk.halted else (i - offset) % every == 0
+        )
         if do_rebalance:
             p = score_mat[i]
             ret5 = closes[i] / np.clip(closes[max(0, i - 5)], 1e-8, None) - 1.0
@@ -506,7 +521,7 @@ def backtest_alpha_portfolio(
                 max_rvol=max(1.0, rvol),
                 mean_htf=float(np.mean(np.sign(ret5))),
                 mean_adx=0.25,
-                prev_w=target,
+                prev_w=broker.weights(closes[i]),
                 discounts=disc,
                 bar_hour=int(pd.Timestamp(idx[i]).hour),
                 meta_proba=None if meta_mat is None else meta_mat[i],
@@ -514,35 +529,38 @@ def backtest_alpha_portfolio(
             # Deadband: ignore tiny weight changes once a book is open.
             # First entry (flat book) must take the full target — otherwise
             # |w_i| < weight_eps keeps the book empty forever on mild scores.
-            if float(np.sum(np.abs(target))) > 1e-12:
+            if not eng.risk.halted and float(np.sum(np.abs(target))) > 1e-12:
                 delta = np.abs(raw - target)
                 keep = delta < float(eng.weight_eps)
                 raw = np.where(keep, target, raw)
             raw[np.abs(raw) < 0.01] = 0.0
             target = raw
             fill = opens[i + 1]
-            shares_before = broker._shares.copy()
-            res = broker.rebalance_to_weights(target, fill, bar_volumes=vols[i + 1])
+            shares_before = broker.shares
+            res = broker.rebalance_to_weights(target, fill, bar_volumes=vols[i])
             trades += int(res.n_orders)
+            total_fees += float(res.fees_paid)
             ts = int(pd.Timestamp(idx[i + 1]).timestamp())
-            dshares = broker._shares - shares_before
+            dshares = res.shares - shares_before
             for j, tname in enumerate(tickers):
                 dq = float(dshares[j])
                 if abs(dq) < 1e-9:
                     continue
+                side = "buy" if dq > 0 else "sell"
+                price = broker.fill_price(float(fill[j]), side=side, i=j)
                 trade_rows.append(
                     {
                         "time": ts,
                         "step": int(i),
                         "ticker": tname,
-                        "side": "buy" if dq > 0 else "sell",
+                        "side": side,
                         "qty": abs(dq),
-                        "price": float(fill[j]),
+                        "price": price,
                         "score": float(score_mat[i, j]),
                         "weight": float(target[j]),
-                        "shares": float(broker._shares[j]),
+                        "shares": float(res.shares[j]),
                         "equity": float(res.equity),
-                        "fees": float(res.fees_paid),
+                        "fees": abs(dq) * price * eng.fee_rate,
                     }
                 )
             wrow: dict[str, Any] = {"time": ts, "step": int(i), "equity": float(res.equity)}
@@ -555,8 +573,25 @@ def backtest_alpha_portfolio(
         equity.append(float(eq))
         times.append(int(pd.Timestamp(idx[i + 1]).timestamp()))
 
+    estimated_exit_cost = 0.0
+    if reserve_exit_cost:
+        for j, shares in enumerate(broker.shares):
+            if shares == 0.0:
+                continue
+            mark = float(closes[-1, j])
+            liquidation_price = broker.fill_price(
+                mark, side="sell" if shares > 0 else "buy", i=j
+            )
+            estimated_exit_cost += shares * (mark - liquidation_price)
+            estimated_exit_cost += abs(shares) * liquidation_price * eng.fee_rate
+        equity[-1] -= estimated_exit_cost
+
     metrics = summarize_equity_path(equity, times=times, initial_capital=initial_capital)
     metrics["n_trades"] = trades
+    metrics["fees_paid"] = total_fees
+    metrics["overnight_cost"] = overnight_cost
+    if reserve_exit_cost:
+        metrics["estimated_exit_cost"] = estimated_exit_cost
     metrics["tickers"] = tickers
     metrics["bars"] = len(idx)
     metrics["engine"] = {
@@ -581,13 +616,24 @@ def backtest_alpha_portfolio(
         "margin_mode": eng.margin_mode,
         "margin_budget": eng.margin_budget,
         "default_discount": eng.default_discount,
-        "margin_usage_last": float(margin_usage(target, disc)),
+        "margin_usage_last": float(margin_usage(broker.weights(closes[-1]), disc)),
+        "max_bar_participation": eng.max_bar_participation,
+        "liquidity_proxy": "previous_completed_bar",
+        "missing_volume_tickers": [t for t in tickers if "volume" not in frames[t]],
+        "close_fill_tickers": [t for t in tickers if "open" not in frames[t]],
+        "overnight_borrow_rate": eng.overnight_borrow_rate,
+        "overnight_short_rate": eng.overnight_short_rate,
+        "kill_dd": eng.risk.kill_dd,
+        "risk_halted": eng.risk.halted,
         "implied_max_leverage": float(
             implied_leverage(float(np.min(disc))) * float(eng.margin_budget)
             if eng.margin_mode == "bcs_discount"
             else eng.leverage
         ),
     }
+    if include_equity_path:
+        metrics["equity_path"] = equity
+        metrics["equity_times"] = times
     if out_dir:
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)

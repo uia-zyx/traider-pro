@@ -60,10 +60,14 @@ def algo_class(algo: str):
     return QRDQN if key == "qrdqn" else RecurrentPPO
 
 
-def _policy_kwargs(net_arch: tuple[int, ...], algo: str) -> dict[str, Any]:
+def _policy_kwargs(net_arch: tuple[int, ...], algo: str, device: str) -> dict[str, Any]:
     if algo in {"ppo", "rppo"}:
         return {"net_arch": dict(pi=list(net_arch), vf=list(net_arch))}
-    return {"net_arch": list(net_arch)}
+    kwargs: dict[str, Any] = {"net_arch": list(net_arch)}
+    if algo == "qrdqn" and device == "cpu":
+        # Quantile loss compares all pairs, so CPU cost grows quadratically.
+        kwargs["n_quantiles"] = 51
+    return kwargs
 
 
 def _value_defaults(algo: str, *, device: str) -> dict[str, Any]:
@@ -122,7 +126,7 @@ def build_model(
 
     kwargs: dict[str, Any] = {
         "learning_rate": learning_rate,
-        "policy_kwargs": _policy_kwargs(net_arch, key),
+        "policy_kwargs": _policy_kwargs(net_arch, key, device),
         "seed": seed,
         "verbose": 0,
         "device": device,
@@ -138,16 +142,16 @@ def default_agent_roster(n_models: int = 10) -> list[AgentSpec]:
     roster = [
         # Zero extra cost — rely on broker fees so agents keep trading.
         AgentSpec("ppo_bal", "ppo", "MlpPolicy", 2.0, 0.0, 3e-4, (128, 128), 5, 320_000),
-        AgentSpec("ppo_seed2", "ppo", "MlpPolicy", 2.0, 0.0, 3e-4, (128, 128), 15, 320_000),
         AgentSpec("qrdqn_bal", "qrdqn", "MlpPolicy", 2.0, 0.0, 3e-4, (128, 64), 0, 280_000),
+        AgentSpec("rppo_mem", "rppo", "MlpLstmPolicy", 2.0, 0.0, 3e-4, (64, 64), 7, 260_000),
+        AgentSpec("ppo_flat", "ppo", "MlpPolicy", 1.5, 0.0, 3e-4, (64, 64), 11, 240_000),
+        AgentSpec("ppo_seed2", "ppo", "MlpPolicy", 2.0, 0.0, 3e-4, (128, 128), 15, 320_000),
         AgentSpec("ppo_lev25", "ppo", "MlpPolicy", 2.5, 0.001, 3e-4, (128, 128), 6, 340_000),
         AgentSpec("qrdqn_fast", "qrdqn", "MlpPolicy", 2.0, 0.0, 8e-4, (128, 64), 1, 280_000),
         AgentSpec("ppo_wide", "ppo", "MlpPolicy", 2.0, 0.001, 3e-4, (256, 128), 21, 340_000),
-        AgentSpec("rppo_mem", "rppo", "MlpLstmPolicy", 2.0, 0.0, 3e-4, (64, 64), 7, 260_000),
         AgentSpec("ppo_aggr", "ppo", "MlpPolicy", 3.0, 0.002, 5e-4, (128, 128), 9, 360_000),
         AgentSpec("qrdqn_wide", "qrdqn", "MlpPolicy", 2.5, 0.001, 3e-4, (256, 128), 2, 280_000),
         AgentSpec("dqn_bal", "dqn", "MlpPolicy", 2.0, 0.0, 3e-4, (128, 64), 3, 240_000),
-        AgentSpec("ppo_flat", "ppo", "MlpPolicy", 1.5, 0.0, 3e-4, (64, 64), 11, 240_000),
         AgentSpec("qrdqn_lev3", "qrdqn", "MlpPolicy", 3.0, 0.002, 3e-4, (128, 64), 8, 280_000),
     ]
     if n_models <= len(roster):

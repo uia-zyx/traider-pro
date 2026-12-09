@@ -1,6 +1,6 @@
 {
   "weight_mode": "z_sigma",
-  "leverage": 22.0,
+  "leverage": 1.0,
   "topk_long": 2,
   "topk_short": 2,
   "rebalance_every": 80,

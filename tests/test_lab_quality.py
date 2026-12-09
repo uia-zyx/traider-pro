@@ -87,11 +87,29 @@ def test_load_lab_quality_from_artifacts(tmp_path: Path, monkeypatch):
     assert q["summary"]["n_folds"] == 2
     assert q["summary"]["blend_sharpe"] == 1.62
     assert q["summary"]["blend_criterion"] is True
-    assert q["summary"]["score_basis"] == "blend"
+    assert q["summary"]["score_basis"] == "alpha_wf"
+    assert q["summary"]["target_status"] == "unverified"
     assert len(q["charts"]["fold_sharpes"]) == 2
     assert q["charts"]["fold_tags"] == ["2024-01", "2024-02"]
-    # Blend Sharpe 1.62 → readiness in «сильная»
-    assert q["readiness"]["score"] >= 75
-    assert q["readiness"]["label"] == "сильная"
+    assert q["readiness"]["score"] < 55
     assert q["board"][0]["id"] == "fold-1"
     assert q["model_path"] and q["model_path"].endswith("alpha_rank_v3_vol.joblib")
+
+
+def test_target_reads_pooled_oos_and_requires_coverage(tmp_path):
+    path = tmp_path / "nested_wf_rank" / "latest.json"
+    path.parent.mkdir()
+    report = {
+        "pooled_oos_sharpe": 5.4, "mean_sharpe": 19.0, "n_oos_days": 59,
+        "n_oos_trades": 38, "n_valid_folds": 3,
+    }
+
+    def summary():
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return load_lab_quality(log_root=tmp_path, checkpoint_dir=tmp_path)["summary"]
+
+    assert summary()["target_status"] == "unverified"
+    report["n_oos_days"] = 60
+    assert summary()["target_status"] == "reached"
+    report["pooled_oos_sharpe"] = 4.9
+    assert summary()["target_status"] == "below"

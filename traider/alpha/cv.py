@@ -5,6 +5,54 @@ import numpy as np
 import pandas as pd
 
 
+def forward_label_folds(
+    times: pd.DatetimeIndex,
+    label_end: pd.DatetimeIndex,
+    *,
+    n_splits: int,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Expanding training folds anchored on when each label became observable."""
+    unique = times.unique().sort_values()
+    if len(times) != len(label_end) or n_splits < 2 or len(unique) < 20 * (n_splits + 1):
+        raise ValueError(f"not enough unique timestamps for {n_splits} forward folds")
+    blocks = np.array_split(np.arange(len(unique)), n_splits + 1)
+    folds = []
+    for i, block in enumerate(blocks[1:], 1):
+        start = unique[block[0]]
+        train = np.flatnonzero((times < start) & (label_end < start))
+        val_mask = times >= start
+        if i < n_splits:
+            end = unique[blocks[i + 1][0]]
+            val_mask &= (times < end) & (label_end < end)
+        val = np.flatnonzero(val_mask)
+        if len(train) >= 100 and len(val) >= 50:
+            folds.append((train, val))
+    if len(folds) < 2:
+        raise ValueError("forward CV produced fewer than two usable folds")
+    return folds
+
+
+def holdout_label_split(
+    times: pd.DatetimeIndex, label_end: pd.DatetimeIndex, cut: pd.Timestamp | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pre-cut starts with post-cut label ends belong to neither partition."""
+    valid = ~label_end.isna()
+    if cut is None:
+        return valid, np.zeros(len(times), dtype=bool)
+    return valid & (times < cut) & (label_end < cut), valid & (times >= cut)
+
+
+def validation_metadata(
+    times: pd.DatetimeIndex, label_end: pd.DatetimeIndex, cut: pd.Timestamp | None
+) -> dict[str, str | int | None]:
+    return {
+        "validation_protocol": "expanding_label_end_v1",
+        "holdout_cut": cut.isoformat() if cut is not None else None,
+        "train_label_end": label_end.max().isoformat(),
+        "n_train": len(times),
+    }
+
+
 def purged_kfold_indices(
     n: int,
     *,

@@ -34,7 +34,8 @@ describe("trainWizard", () => {
 
   it("clamps step and exposes auto optimum", () => {
     expect(clampStep(0)).toBe(1)
-    expect(clampStep(99)).toBe(3)
+    expect(clampStep(99)).toBe(4)
+    expect(clampStep(NaN)).toBe(1)
     expect(AUTO_OPTIMUM.intervalMinutes).toBe(10)
     expect(AUTO_OPTIMUM.lookbackDays).toBe(1500)
     expect(AUTO_OPTIMUM.horizon).toBe(54)

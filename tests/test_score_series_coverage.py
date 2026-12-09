@@ -1,21 +1,22 @@
 """Score series must cover sim candle window (no early-bar holes)."""
 from __future__ import annotations
 
-from pathlib import Path
+import pytest
+
+from traider.api.deps import checkpoint_dir, data_dir
 
 from traider.api.routers.data import get_ohlc
 from traider.live.auto import AutoLiveEngine
 
 
 def test_score_series_covers_train_sim_window():
+    mp = checkpoint_dir() / "alpha" / "alpha_rank_v3_vol.joblib"
+    backup = data_dir() / "moex_universe_backup" / "parquet" / "SBER_10m.parquet"
+    if not (mp.is_file() and backup.is_file()):
+        pytest.skip("requires a trained alpha checkpoint and local MOEX history")
     ohlc = get_ohlc("SBER", limit=12000, interval=10, fetch=False, lookback_days=180)
     candles = ohlc["candles"]
     assert len(candles) > 1000
-
-    mp = Path("checkpoints/alpha/alpha_rank_v3_vol.joblib")
-    if not mp.exists():
-        mp = Path("/app/checkpoints/alpha/alpha_rank_v3_vol.joblib")
-    assert mp.exists(), "alpha_rank_v3_vol checkpoint required"
 
     eng = AutoLiveEngine()
     res = eng.score(

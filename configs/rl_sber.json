@@ -3,7 +3,13 @@
   "n_models": 10,
   "lookback_days": 900,
   "interval_minutes": 60,
-  "holdout_months": 6,
+  "holdout_months": 12,
+  "execution": {
+    "fee_rate": 0.0003,
+    "slippage": 0.0001,
+    "overnight_borrow_rate": 0.2,
+    "overnight_short_rate": 0.1
+  },
   "out_dir": "checkpoints/rl",
   "timesteps_scale": 1.0
 }

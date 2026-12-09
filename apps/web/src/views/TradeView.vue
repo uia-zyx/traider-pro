@@ -85,14 +85,14 @@ const SIGNAL_TABS: SignalTab[] = [
       },
       {
         id: "finrlx",
-        label: "RL",
-        title: "RL-портфель",
+        label: "FinRL-X",
+        title: "FinRL-X · правила аллокации",
         weight_mode: "finrlx",
         topk: 3,
         use_meta_size: true,
         reb: 54,
-        summary: "Веса из RL-агента (FinRL-X стиль).",
-        how: "Checkpoint должен быть RL. Распределение позиций задаёт политика, не простой топ-N.",
+        summary: "Веса портфеля по правилам FinRL-X и сигналам alpha.",
+        how: "Выберите обученную alpha-модель. Аллокатор преобразует её оценки в веса портфеля.",
       },
     ],
   },
@@ -235,7 +235,7 @@ const tradeTickers = computed(() => {
   if (prefsTradeTickers.value.length) return prefsTradeTickers.value
   const t = model.value?.tickers
   if (Array.isArray(t) && t.length >= 1) return t.map((x) => String(x).toUpperCase())
-  return rl.tickers.length ? rl.tickers : ["SBER", "GAZP", "LKOH", "GMKN", "ROSN", "NVTK", "MTSS", "MAGN", "ALRS", "MOEX"]
+  return rl.settings.tickers.length ? rl.settings.tickers : ["SBER", "GAZP", "LKOH", "GMKN", "ROSN", "NVTK", "MTSS", "MAGN", "ALRS", "MOEX"]
 })
 
 function syncModeParamsFromPreset(m: ModeDef) {
@@ -246,7 +246,7 @@ function syncModeParamsFromPreset(m: ModeDef) {
 
 const modeIsTopk = computed(() => currentMode.value.weight_mode === "topk")
 const modeIsZ = computed(() => currentMode.value.weight_mode === "z_sigma")
-const modeIsRl = computed(() => currentMode.value.weight_mode === "finrlx")
+const modeIsFinRlx = computed(() => currentMode.value.weight_mode === "finrlx")
 
 const longPicks = computed(() =>
   pickTargets.value
@@ -932,7 +932,7 @@ watch(
             </div>
           </div>
 
-          <div v-else-if="(modeIsZ || modeIsRl) && weightedPicks.length" class="overflow-hidden rounded-md border border-border">
+          <div v-else-if="(modeIsZ || modeIsFinRlx) && weightedPicks.length" class="overflow-hidden rounded-md border border-border">
             <button
               v-for="r in weightedPicks"
               :key="'W' + r.ticker"

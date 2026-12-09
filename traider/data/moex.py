@@ -350,7 +350,7 @@ def load_backup_ohlcv(
         if need not in raw.columns and need in cols:
             raw = raw.rename(columns={cols[need]: need})
     if "volume" not in raw.columns:
-        for alt in ("value", "vol", "Volume"):
+        for alt in ("vol", "Volume"):
             if alt in raw.columns:
                 raw = raw.rename(columns={alt: "volume"})
                 break
@@ -391,40 +391,27 @@ def load_ticker_ohlcv(
     start, till = _resolve_range(
         lookback_days=lookback_days, date_from=date_from, date_to=date_to
     )
-    backup_full = load_backup_ohlcv(ticker, data_dir)
-    backup: pd.DataFrame | None = None
-    backup_end: pd.Timestamp | None = None
-    if backup_full is not None and len(backup_full) > 50:
-        if "begin" in backup_full.columns:
-            mask = (backup_full["begin"] >= start) & (
-                backup_full["begin"] <= till + pd.Timedelta(days=1)
-            )
-            backup = backup_full.loc[mask].reset_index(drop=True)
-            if len(backup_full):
-                backup_end = pd.Timestamp(backup_full["begin"].max())
-        else:
-            backup = backup_full
-        if backup is not None and len(backup) <= 50:
-            backup = None
-
-    lag = pd.Timedelta(days=max(0, int(max_backup_lag_days)))
-    backup_fresh = (
-        backup is not None
-        and len(backup) > 50
-        and backup_end is not None
-        and backup_end >= till - lag
-    )
-    if backup_fresh:
-        return backup  # type: ignore[return-value]
-
     if interval not in NATIVE:
-        if backup is not None and len(backup) > 50:
-            return backup
         raise ValueError(f"interval {interval} not in {NATIVE}")
 
-    # Extend from last backup bar (or full lookback) via MOEX ISS
+    end = till + pd.Timedelta(days=1)
+    backup_full = load_backup_ohlcv(ticker, data_dir, interval=interval)
+    backup: pd.DataFrame | None = None
+    backup_covers_start = False
+    lag = pd.Timedelta(days=max(0, int(max_backup_lag_days)))
+    if backup_full is not None and not backup_full.empty:
+        mask = (backup_full["begin"] >= start) & (backup_full["begin"] < end)
+        backup = backup_full.loc[mask].reset_index(drop=True)
+        if backup.empty:
+            backup = None
+        else:
+            backup_covers_start = pd.Timestamp(backup_full["begin"].min()) <= start + lag
+
     fetch_from = start
-    if backup_end is not None:
+    if backup is not None and backup_covers_start:
+        backup_end = pd.Timestamp(backup["begin"].max())
+        if backup_end >= till - lag:
+            return backup
         fetch_from = max(start, (backup_end - pd.Timedelta(days=2)).normalize())
     try:
         live = fetch_candles(
@@ -434,14 +421,15 @@ def load_ticker_ohlcv(
             till.date().isoformat(),
         )
     except Exception:
-        if backup is not None and len(backup) > 50:
+        if backup is not None:
             return backup
         raise
 
-    if backup is None or len(backup) == 0:
-        return live
-    if live is None or len(live) == 0:
+    live = live.loc[(live["begin"] >= start) & (live["begin"] < end)]
+    if live.empty and backup is not None:
         return backup
+    if backup is None:
+        return live.reset_index(drop=True)
 
     merged = (
         pd.concat([backup, live], axis=0, ignore_index=True)

@@ -46,7 +46,7 @@ test.describe("Lab wizard", () => {
       return route.fulfill({ status: 200, json: {} })
     })
 
-    await page.goto("/lab")
+    await page.goto("/pipeline")
     await expect(page.getByTestId("lab-wizard")).toBeVisible()
     await expect(page.getByTestId("wizard-panel-1")).toBeVisible()
     await expect(page.getByTestId("ticker-picker")).toBeVisible()
@@ -54,14 +54,56 @@ test.describe("Lab wizard", () => {
     await page.getByTestId("wizard-next").click()
     await expect(page.getByTestId("wizard-panel-2")).toBeVisible()
     await page.getByTestId("time-auto").click()
-    await expect(page.getByTestId("lookback-days")).toHaveValue("1200")
+    await expect(page.getByTestId("lookback-days")).toHaveValue("1500")
 
     await page.getByTestId("wizard-next").click()
     await expect(page.getByTestId("wizard-panel-3")).toBeVisible()
     await page.getByTestId("train-auto").click()
-    await expect(page.getByTestId("per-ticker")).toHaveValue("4")
+    await expect(page.getByTestId("vol-scale")).toBeChecked()
     await expect(page.getByTestId("start-train")).toBeEnabled()
+    await expect(page.getByTestId("lab-metrics")).toContainText("Цель Sharpe 5–10")
+    await page.getByRole("link", { name: "Обучение RL", exact: true }).last().click()
+    await expect(page.getByTestId("rl-workspace")).toBeVisible()
   })
+})
+
+test("RL separates validation from the holdout and sends edited training parameters", async ({ page }) => {
+  let requested: Record<string, unknown> | null = null
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === "/api/meta/rl-default") {
+      return route.fulfill({ json: { ticker: "SBER", n_models: 4, lookback_days: 900 } })
+    }
+    if (path === "/api/models/rl/leaderboard") {
+      const model = { rank: 1, run_id: "a", ticker: "SBER", agent: "PPO", val_sharpe: 1.53, sharpe: -0.5 }
+      return route.fulfill({ json: {
+        selection: "validation_only",
+        best: model,
+        models: [model],
+        portfolio: { ok: true, sharpe: 1.23, ret: 0.1 },
+      } })
+    }
+    if (path === "/api/data/tickers") return route.fulfill({ json: [{ ticker: "SBER", rows: 1000 }] })
+    if (path === "/api/jobs") {
+      if (route.request().method() === "POST") {
+        requested = route.request().postDataJSON() as Record<string, unknown>
+        return route.fulfill({ status: 201, json: { id: "j1", type: "train_rl_sweep", status: "queued", config: {} } })
+      }
+      return route.fulfill({ json: [] })
+    }
+    if (path === "/api/jobs/j1/events") {
+      return route.fulfill({ contentType: "text/event-stream", body: "event: status\ndata: {\"id\":\"j1\",\"type\":\"train_rl_sweep\",\"status\":\"running\"}\n\n" })
+    }
+    return route.fulfill({ json: {} })
+  })
+  await page.goto("/rl")
+  await expect(page.getByTestId("rl-leaderboard")).toContainText("1.53")
+  await expect(page.getByTestId("rl-leaderboard")).toContainText("-0.50")
+  await expect(page.getByTestId("rl-sharpe-target")).toHaveText("Ниже цели")
+  await page.getByTestId("rl-perTicker").fill("2")
+  await page.getByTestId("rl-start").click()
+  await expect.poll(() => requested).toMatchObject({ type: "train_rl_sweep", config: { tickers: ["SBER"], per_ticker_models: 2 } })
+  await expect(page.getByTestId("job-strip")).toContainText("Обучение RL")
 })
 
 test.describe("Trade model picker", () => {
@@ -125,4 +167,28 @@ test.describe("Trade model picker", () => {
     await page.getByTestId("trade-tab-manual").click()
     await expect(page.getByTestId("trade-tab-auto")).toBeVisible()
   })
+})
+
+test("mobile grouped menu reaches models, replays and providers", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (["/api/jobs", "/api/models", "/api/sims", "/api/data/tickers"].includes(path)) return route.fulfill({ json: [] })
+    if (path === "/api/markets/providers") return route.fulfill({ json: { providers: [] } })
+    return route.fulfill({ json: {} })
+  })
+  await page.goto("/rl")
+  const menuButton = page.getByRole("button", { name: "Открыть меню" })
+  const menu = page.getByRole("navigation", { name: "Все разделы" })
+  await menuButton.click()
+  await expect(menu.getByRole("group", { name: "Исследования" })).toBeVisible()
+  await menu.getByRole("link", { name: "Модели", exact: true }).click()
+  await expect(page).toHaveURL(/\/models$/)
+  await expect(menu).toBeHidden()
+  await menuButton.click()
+  await menu.getByRole("link", { name: "Симуляции" }).click()
+  await expect(page).toHaveURL(/\/sim$/)
+  await menuButton.click()
+  await menu.getByRole("link", { name: "Рынки" }).click()
+  await expect(page).toHaveURL(/\/markets$/)
 })

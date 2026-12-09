@@ -14,20 +14,15 @@ def mom_residual_scores(
     tickers = list(closes.keys())
     if not tickers:
         return {}
-    rets = []
-    for t in tickers:
-        c = np.asarray(closes[t], dtype=np.float64)
-        r = pd.Series(c).pct_change(win).fillna(0.0).to_numpy(dtype=np.float64)
-        rets.append(r)
-    mat = np.column_stack(rets)
-    mu = np.nanmean(mat, axis=1, keepdims=True)
-    z = mat - mu
-    n = z.shape[1]
-    ranks = np.empty_like(z)
-    order = np.argsort(z, axis=1)
-    for i in range(z.shape[0]):
-        ranks[i, order[i]] = np.linspace(0.05, 0.95, n)
-    return {t: ranks[:, j].astype(np.float64) for j, t in enumerate(tickers)}
+    returns = pd.DataFrame({
+        ticker: pd.Series(closes[ticker], dtype=float).pct_change(win, fill_method=None)
+        for ticker in tickers
+    })
+    residual = returns.sub(returns.mean(axis=1), axis=0)
+    ranks = residual.rank(axis=1, method="average")
+    denominators = (residual.notna().sum(axis=1) - 1).replace(0, np.nan)
+    scores = (0.05 + 0.90 * ranks.sub(1.0).div(denominators, axis=0)).fillna(0.5)
+    return {ticker: scores[ticker].to_numpy(dtype=np.float64) for ticker in tickers}
 
 
 def mom_residual_from_frames(
@@ -45,7 +40,7 @@ def mom_residual_from_frames(
         return {t: np.full(len(frames[t]), 0.5, dtype=np.float64) for t in tickers}
     idx = idx.sort_values()
     closes = {
-        t: frames[t].reindex(idx)["close"].ffill().bfill().to_numpy(np.float64) for t in tickers
+        t: frames[t].reindex(idx)["close"].ffill().to_numpy(np.float64) for t in tickers
     }
     aligned = mom_residual_scores(closes, win=win)
     # Re-expand to each ticker's native index (ffill) so callers keep per-frame lengths.
@@ -55,7 +50,6 @@ def mom_residual_from_frames(
         out[t] = (
             ser.reindex(pd.DatetimeIndex(pd.to_datetime(frames[t].index)))
             .ffill()
-            .bfill()
             .fillna(0.5)
             .to_numpy(np.float64)
         )

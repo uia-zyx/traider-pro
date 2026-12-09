@@ -66,10 +66,11 @@ def fit_predict_alpha_score(
     score = np.full(n, NEUTRAL_SCORE, dtype=np.float32)
 
     train_pos = frame.index.get_indexer(train_df.index)
-    train_pos = train_pos[train_pos >= 0]
     if train_pos.size == 0:
         return score
-    train_end = int(train_pos.max()) + 1  # exclusive
+    if not np.array_equal(train_pos, np.arange(train_pos.size)):
+        raise ValueError("RL alpha training rows must be a chronological prefix of the full frame")
+    train_end = train_pos.size
 
     def _fit_before(cutoff: int):
         """Fit on labeled bars whose label window closes before ``cutoff``."""

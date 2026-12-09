@@ -21,22 +21,24 @@ const trades = shallowRef<Array<Record<string, unknown>>>([])
 const tradesTotal = ref(0)
 const error = ref("")
 const loading = ref(false)
+let runRequest = 0
 
 const metrics = computed(() => (detail.value?.metrics as Record<string, unknown>) || null)
 const engine = computed(() => (metrics.value?.engine as Record<string, unknown>) || null)
 
 function pct(x?: unknown) {
-  const n = Number(x)
+  const n = typeof x === "number" ? x : NaN
   if (!Number.isFinite(n)) return "—"
   return `${(n * 100).toFixed(1)}%`
 }
 
 function finiteFixed(value: unknown, digits: number) {
-  const n = Number(value)
+  const n = typeof value === "number" ? value : NaN
   return Number.isFinite(n) ? n.toFixed(digits) : "—"
 }
 
 function tradeTime(value: unknown) {
+  if (value == null || value === "") return "—"
   const seconds = Number(value)
   if (!Number.isFinite(seconds)) return "—"
   const date = new Date(seconds * 1000)
@@ -71,49 +73,46 @@ async function refresh() {
   error.value = ""
   try {
     sims.value = await api.listSims()
-    if (!selected.value && sims.value[0]) selected.value = sims.value[0].id
+    const id = typeof route.query.id === "string" ? route.query.id : ""
+    if (!selected.value) selected.value = id || sims.value[0]?.id || ""
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   }
 }
 
 async function loadRun(id: string) {
-  if (!id) return
-  loading.value = true
+  const request = ++runRequest
+  loading.value = Boolean(id)
   error.value = ""
+  detail.value = null
+  equity.value = null
+  trades.value = []
+  tradesTotal.value = 0
+  if (!id) return
   try {
-    const d = await api.getSim(id)
-    detail.value = d as unknown as Record<string, unknown>
-    if (d.files.equity) {
-      const eq = await api.simEquity(id)
-      equity.value = { time: eq.time, equity: eq.equity }
-    } else {
-      equity.value = null
-    }
-    if (d.files.trades) {
-      const tr = await api.simTrades(id, 400)
-      trades.value = tr.trades
-      tradesTotal.value = tr.total
-    } else {
-      trades.value = []
-      tradesTotal.value = 0
-    }
+    const result = await api.getSim(id)
+    if (request !== runRequest) return
+    detail.value = result as unknown as Record<string, unknown>
+    const [curve, fills] = await Promise.all([
+      result.files.equity ? api.simEquity(id) : null,
+      result.files.trades ? api.simTrades(id, 400) : null,
+    ])
+    if (request !== runRequest) return
+    equity.value = curve
+    trades.value = fills?.trades ?? []
+    tradesTotal.value = fills?.total ?? 0
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
+    if (request === runRequest) error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    loading.value = false
+    if (request === runRequest) loading.value = false
   }
 }
 
-watch(selected, (id) => {
-  void loadRun(id)
+watch(selected, (id) => void loadRun(id))
+watch(() => route.query.id, (id) => {
+  if (typeof id === "string") selected.value = id
 })
-
-onMounted(async () => {
-  const q = typeof route.query.id === "string" ? route.query.id : ""
-  if (q) selected.value = q
-  await refresh()
-})
+onMounted(refresh)
 </script>
 
 <template>

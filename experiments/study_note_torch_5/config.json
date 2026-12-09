@@ -7,6 +7,7 @@
   "max_slots": 3,
   "fee_rate": 0.0004,
   "slippage": 0.0008,
+  "short_borrow_rate": 0.10,
   "holdout_frac": 0.20,
   "val_frac": 0.10,
   "bc_epochs": 12,
@@ -23,7 +24,7 @@
   "eval_every": 10,
   "amp": true,
   "idle_penalty": 0.012,
-  "notes": "v3e: DD≤18% + Sharpe target 3–10 (vol tax, sharpe-weighted holdout)",
+  "notes": "Контроль просадки и цель Sharpe 5–10 с подбором параметров на валидации",
   "stage1": {
     "total_updates": 48,
     "lr": 0.00025,

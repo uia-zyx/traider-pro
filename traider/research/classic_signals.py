@@ -34,7 +34,8 @@ def rsi_mean_rev_side(close: np.ndarray, *, period: int = 14, lo: float = 30, hi
     d = c.diff()
     gain = d.clip(lower=0).rolling(period, min_periods=period).mean()
     loss = (-d.clip(upper=0)).rolling(period, min_periods=period).mean()
-    rs = gain / loss.replace(0, np.nan)
+    # Zero loss with positive gains implies RSI 100. A flat window is neutral.
+    rs = (gain / loss).mask((gain == 0) & (loss == 0), 1.0)
     rsi = 100 - (100 / (1 + rs))
     r = rsi.to_numpy(dtype=np.float64)
     side = np.zeros(len(c), dtype=np.float64)

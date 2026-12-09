@@ -16,6 +16,8 @@
   "max_short_score": 0.3,
   "leverage": 5.0,
   "weight_eps": 0.05,
+  "overnight_borrow_rate": 0.20,
+  "overnight_short_rate": 0.10,
   "margin_mode": "bcs_discount",
   "margin_budget": 1.0,
   "default_discount": 1.0,

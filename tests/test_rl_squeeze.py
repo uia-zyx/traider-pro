@@ -40,3 +40,16 @@ def test_squeeze_from_leaderboard(tmp_path: Path, monkeypatch):
     recipe = json.loads(Path(out["recipe_path"]).read_text(encoding="utf-8"))
     assert {a["id"] for a in recipe["algorithms"]} == {"alpha"}
     assert len(out["next_steps"]) >= 2
+
+
+def test_failed_new_sweep_cannot_reuse_old_zip(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CHECKPOINT_DIR", str(tmp_path))
+    rl = tmp_path / "rl"
+    rl.mkdir()
+    (rl / "old.zip").write_bytes(b"zip")
+    (rl / "leaderboard.json").write_text(json.dumps({
+        "ok": False,
+        "selection": "validation_only",
+        "models": [],
+    }), encoding="utf-8")
+    assert rl_squeeze.resolve_best_rl() is None

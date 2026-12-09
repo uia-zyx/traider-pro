@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from traider.logutil import get_logger
+from traider.rl.selection import finite_metric, passes_val_filter, val_rank_key
 
 log = get_logger("traider.live.rl_squeeze")
 
@@ -30,28 +31,27 @@ def _leaderboard() -> dict[str, Any]:
         return {"ok": False, "models": [], "best": None}
 
 
-def _score_key(m: dict[str, Any]) -> tuple[float, float, float]:
-    h = m.get("holdout") if isinstance(m.get("holdout"), dict) else {}
-    sharpe = float(h.get("sharpe") or m.get("sharpe") or m.get("val_sharpe") or -9)
-    ret = float(h.get("ret") or m.get("ret") or m.get("ann_ret") or -9)
-    dd = float(h.get("max_dd") or m.get("max_dd") or 0)
-    # prefer high sharpe/ret, milder DD (less negative better → use -abs)
-    return (sharpe, ret, -abs(dd))
+def _has_policy(row: Any) -> bool:
+    if not isinstance(row, dict):
+        return False
+    policy = row.get("policy")
+    return isinstance(policy, str) and Path(policy).suffix == ".zip" and Path(policy).is_file()
 
 
 def resolve_best_rl() -> dict[str, Any] | None:
     lb = _leaderboard()
-    best = lb.get("best")
-    if isinstance(best, dict) and (best.get("policy") or best.get("run_id")):
-        return best
-    models = [m for m in (lb.get("models") or []) if isinstance(m, dict)]
-    if models:
-        ranked = sorted(models, key=_score_key, reverse=True)
-        return ranked[0]
-    zips = sorted((_ckpt() / "rl").glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not zips:
+    if not lb.get("ok"):
         return None
-    return {"policy": str(zips[0]), "agent": zips[0].stem, "source": "newest_zip"}
+    if lb.get("selection") == "validation_only":
+        best = lb.get("best_policy")
+        if _has_policy(best) and passes_val_filter(best):
+            return best
+    else:
+        # Prior sweeps persisted their own validation-ranked winner.
+        best = lb.get("best")
+        if _has_policy(best):
+            return best
+    return next((row for row in _ranked_models(lb) if _has_policy(row) and passes_val_filter(row)), None)
 
 
 def write_best_pointer(best: dict[str, Any]) -> Path:
@@ -79,12 +79,12 @@ def write_trade_recipe(best: dict[str, Any], *, prefer_signal: str = "alpha") ->
         "algorithms": [
             {
                 "id": "alpha",
-                "label": "Своя (α + RL веса)",
+                "label": "Alpha + FinRL-X",
                 "trade": {
                     "signal": "alpha",
                     "weight_mode": "finrlx",
                     "model": alphas[0]["id"] if alphas else None,
-                    "note": "RL zip не скорит сам — нужен α-checkpoint; режим RL (finrlx).",
+                    "note": "FinRL-X распределяет веса по сигналам alpha-модели. RL-политика .zip используется для отдельного бэктеста.",
                 },
             },
         ],
@@ -92,19 +92,19 @@ def write_trade_recipe(best: dict[str, Any], *, prefer_signal: str = "alpha") ->
         "alpha_candidates": alphas,
         "trade_hints": {
             "alpha_mode": "finrlx",
-            "note": "После RL: Своя+finrlx+α checkpoint или backtest_rl offline.",
+            "note": "Для FinRL-X выберите alpha-модель. Для RL-политики запустите отдельный бэктест.",
         },
     }
     out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return out
 
 
-def _top_models(n: int = 10) -> list[dict[str, Any]]:
-    lb = _leaderboard()
-    models = [m for m in (lb.get("models") or []) if isinstance(m, dict)]
-    if not models:
-        return []
-    return sorted(models, key=_score_key, reverse=True)[:n]
+def _ranked_models(lb: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = [
+        row for row in (lb.get("models") or [])
+        if isinstance(row, dict) and finite_metric(row.get("val_sharpe"))
+    ]
+    return sorted(rows, key=val_rank_key, reverse=True)
 
 
 def squeeze_summary(*, prefer_signal: str = "alpha") -> dict[str, Any]:
@@ -113,13 +113,13 @@ def squeeze_summary(*, prefer_signal: str = "alpha") -> dict[str, Any]:
     if not best:
         return {
             "ok": False,
-            "error": "нет RL-моделей в checkpoints/rl — сначала обучите RL",
+            "error": "Нет доступной RL-политики, прошедшей отбор на валидации",
             "best": None,
         }
     best_path = write_best_pointer(best)
     recipe = write_trade_recipe(best, prefer_signal=prefer_signal)
     lb = _leaderboard()
-    top = _top_models(10)
+    top = _ranked_models(lb)[:10]
     portfolio = lb.get("portfolio") if isinstance(lb.get("portfolio"), dict) else None
     log.info(
         "rl squeeze ok best=%s policy=%s top=%s",
@@ -137,7 +137,7 @@ def squeeze_summary(*, prefer_signal: str = "alpha") -> dict[str, Any]:
         "top_models": top,
         "n_models": int(lb.get("n_models") or len(lb.get("models") or []) or len(top)),
         "next_steps": [
-            "Торговля → Своя → режим RL (finrlx) + α-checkpoint (не .zip)",
+            "Торговля → Alpha + FinRL-X → выберите alpha-модель",
             "Офлайн: job backtest_rl на best.policy / checkpoints/rl/best.json",
         ],
     }

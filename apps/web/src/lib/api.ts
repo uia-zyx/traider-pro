@@ -19,7 +19,7 @@ function formatApiDetail(detail: unknown): string {
   return String(detail ?? "request failed")
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, init)
   if (!res.ok) {
     let detail: unknown = res.statusText
@@ -39,6 +39,7 @@ export type JobType =
   | "train_alpha"
   | "train_alpha_rank"
   | "nested_wf_rank"
+  | "policy_benchmark"
   | "backtest_alpha"
   | "build_features"
   | "screen_universe"
@@ -96,6 +97,87 @@ export type ModelInfo = {
   holdout?: Record<string, unknown> | null
   feature_version?: string | null
   meta?: Record<string, unknown> | null
+}
+
+export type RlExecution = {
+  fee_rate?: number
+  slippage?: number
+  overnight_borrow_rate?: number
+  overnight_short_rate?: number
+}
+
+export type RlRow = {
+  rank?: number
+  run_id: string
+  ticker?: string
+  agent?: string
+  algo?: string
+  policy?: string | null
+  ok?: boolean
+  error?: string | null
+  selected?: boolean
+  selected_timesteps?: number | null
+  checkpoint_validation?: Array<{ timesteps: number; sharpe: number; stability_sharpe: number | null; passes_validation: boolean }>
+  val_ok?: boolean
+  val_sharpe?: number | null
+  val_stability_sharpe?: number | null
+  val_ret?: number | null
+  val_max_dd?: number | null
+  val_buy_hold_ret?: number | null
+  val_benchmark_ret?: number | null
+  val_benchmark_sharpe?: number | null
+  val_n_orders?: number | null
+  val_n_trades?: number | null
+  val_windows?: Array<{ start: number; end: number; n_days: number; sharpe: number }>
+  test_ok?: boolean
+  ret?: number | null
+  ann_ret?: number | null
+  max_dd?: number | null
+  sharpe?: number | null
+  n_trades?: number | null
+  n_orders?: number | null
+  buy_hold_ret?: number | null
+  benchmark_ret?: number | null
+  benchmark_sharpe?: number | null
+  turnover?: number | null
+  fees_paid?: number | null
+  overnight_paid?: number | null
+  bankrupt?: boolean
+  sim_dir?: string | null
+}
+
+export type RlLeaderboard = {
+  ok?: boolean
+  error?: string | null
+  created_at?: string
+  selection?: string
+  tickers?: string[]
+  n_models?: number
+  best?: RlRow | null
+  models?: RlRow[]
+  execution?: RlExecution
+  coverage?: Array<{
+    ticker: string
+    trained_agents: number
+    validated_agents: number
+    requested_agents: number
+    portfolio_included: boolean
+    exclusion: string | null
+  }>
+  portfolio?: {
+    ret?: number | null
+    ann_ret?: number | null
+    max_dd?: number | null
+    sharpe?: number | null
+    buy_hold_avg_ret?: number | null
+    n_days?: number | null
+    n_tickers?: number | null
+    trailing_year?: import("@/lib/labQuality").TrailingYear | null
+    tickers?: string[]
+    ok?: boolean
+    error?: string | null
+    out_dir?: string | null
+  }
 }
 
 export const api = {
@@ -326,25 +408,11 @@ export const api = {
       timesteps_scale?: number
       n_envs?: number
       use_alpha?: boolean
+      execution?: RlExecution
     }>("/api/meta/rl-default"),
-  rlLeaderboard: () =>
-    request<{
-      ok?: boolean
-      ticker?: string
-      tickers?: string[]
-      n_models?: number
-      best?: Record<string, unknown> | null
-      best_per_ticker?: Array<Record<string, unknown>>
-      portfolio?: {
-        ret?: number | null
-        ann_ret?: number | null
-        max_dd?: number | null
-        n_days?: number | null
-        ok?: boolean
-        out_dir?: string | null
-      }
-      models?: Array<Record<string, unknown>>
-    }>("/api/models/rl/leaderboard"),
+  rlLeaderboard: () => request<RlLeaderboard>("/api/models/rl/leaderboard"),
+  rlPortfolioEquity: () =>
+    request<{ time: number[]; equity: number[]; n: number }>("/api/models/rl/portfolio/equity"),
   rlSqueeze: () =>
     request<{
       ok: boolean
@@ -576,6 +644,7 @@ export const api = {
 export function subscribeJobEvents(
   id: string,
   handlers: {
+    onOpen?: () => void
     onLog?: (line: string) => void
     onStatus?: (job: Job) => void
     onDone?: (job: Job) => void
@@ -583,6 +652,7 @@ export function subscribeJobEvents(
   },
 ): () => void {
   const es = new EventSource(api.eventsUrl(id))
+  es.onopen = () => handlers.onOpen?.()
   es.addEventListener("log", (ev) => {
     try {
       const data = JSON.parse((ev as MessageEvent).data)

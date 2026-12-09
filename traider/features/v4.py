@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-FEATURE_VERSION = "v4_rel_cs"
+FEATURE_VERSION = "v4_rel_cs_causal"
 
 FEATURE_COLS = (
     "ret_1",
@@ -53,20 +53,30 @@ def session_bars_for_index(index: pd.DatetimeIndex, *, session_minutes: int = 54
     return max(1, int(round(float(session_minutes) / bar_min)))
 
 
-def build_features_v4(ohlcv: pd.DataFrame) -> pd.DataFrame:
+def build_features_v4(
+    ohlcv: pd.DataFrame, *, bar_minutes: int | None = None
+) -> pd.DataFrame:
     """Build relative features from OHLCV with DatetimeIndex or begin column."""
     df = ohlcv.copy()
     if "begin" in df.columns and not isinstance(df.index, pd.DatetimeIndex):
         df = df.set_index(pd.to_datetime(df["begin"]))
     if not isinstance(df.index, pd.DatetimeIndex):
         df.index = pd.to_datetime(df.index)
+    df = df.loc[df.index.notna() & ~df.index.duplicated(keep="last")].sort_index()
+    price_columns = [column for column in ("open", "high", "low", "close") if column in df]
+    prices = df[price_columns].apply(pd.to_numeric, errors="coerce")
+    df = df.loc[(np.isfinite(prices) & prices.gt(0)).all(axis=1)]
 
     close = df["close"].astype(float)
     high = df["high"].astype(float) if "high" in df.columns else close
     low = df["low"].astype(float) if "low" in df.columns else close
     open_ = df["open"].astype(float) if "open" in df.columns else close
-    vol = df["volume"].astype(float) if "volume" in df.columns else pd.Series(1.0, index=df.index)
-    vol = vol.clip(lower=1.0)
+    if "volume" in df.columns:
+        volume = pd.to_numeric(df["volume"], errors="coerce").astype(float)
+        volume = volume.where(np.isfinite(volume) & volume.ge(0.0), 0.0)
+    else:
+        volume = pd.Series(0.0, index=df.index)
+    vol = volume.clip(lower=1.0)
 
     hl = (high - low).clip(lower=1e-8)
     prev = close.shift(1).fillna(close)
@@ -108,7 +118,13 @@ def build_features_v4(ohlcv: pd.DataFrame) -> pd.DataFrame:
     obv = (direction * vol).cumsum()
     obv_z = ((obv - obv.rolling(20, min_periods=1).mean()) / obv.rolling(20, min_periods=1).std().replace(0, 1e-8)).clip(-5, 5)
 
-    session = session_bars_for_index(df.index)
+    if bar_minutes is not None and bar_minutes <= 0:
+        raise ValueError("bar_minutes must be positive")
+    session = (
+        max(1, round(540 / bar_minutes))
+        if bar_minutes is not None
+        else session_bars_for_index(df.index)
+    )
     vwap = (close * vol).rolling(session, min_periods=1).sum() / vol.rolling(session, min_periods=1).sum().clip(lower=1)
 
     low14 = low.rolling(14, min_periods=1).min()
@@ -122,7 +138,7 @@ def build_features_v4(ohlcv: pd.DataFrame) -> pd.DataFrame:
             "high": high,
             "low": low,
             "close": close,
-            "volume": vol,
+            "volume": volume,
             "atr": atr,
             "ret_1": close.pct_change(1).fillna(0),
             "ret_5": close.pct_change(5).fillna(0),

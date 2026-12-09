@@ -1,40 +1,40 @@
-"""Cyclic bake-off of every in-repo allocator/signal on MOEX holdout.
-
-Protocol
---------
-1. Build scored panel once (alpha model).
-2. Also derive alternate signals: mom residual, SMA, Donchian, RSI.
-3. Tune on pre-holdout window; report on holdout only.
-4. Loop families × param grids; keep running leaderboard JSON.
-"""
+"""Tune portfolio rules on recorded out-of-sample scores and test one winner."""
 from __future__ import annotations
 
 import json
-import time
 from dataclasses import asdict, dataclass
-from itertools import product
+from itertools import islice, product
 from pathlib import Path
-from typing import Any, Callable
+from time import perf_counter
+from typing import Any, Iterator
 
 import numpy as np
 import pandas as pd
 
 from traider.backtest.alpha_e2e import (
     _build_scored_panel,
+    _load_bundle,
     _panel_to_frames,
     _slice_panel,
 )
 from traider.data.holdout import holdout_cut_ts
 from traider.portfolio.engine import PortfolioEngine, backtest_alpha_portfolio
-from traider.portfolio.finrlx_pipeline import FinRLXConfig, pipeline_weights
-from traider.research.classic_signals import (
-    donchian_side,
-    rsi_mean_rev_side,
-    score_from_side,
-    sma_cross_side,
+from traider.portfolio.finrlx_pipeline import FinRLXConfig
+from traider.research.frontier_bench import (
+    FinRLXResearchEngine,
+    _classic_scores,
+    _meta_from_forward,
 )
-from traider.research.frontier_bench import _meta_from_forward
 from traider.research.mom_residual import mom_residual_from_frames
+
+
+EXECUTION = {
+    "fee_rate": 0.0003,
+    "slippage": 0.0001,
+    "overnight_borrow_rate": 0.20,
+    "overnight_short_rate": 0.10,
+}
+SIGNALS = ("alpha", "mom60", "sma", "donchian", "rsi")
 
 
 @dataclass
@@ -42,170 +42,124 @@ class Trial:
     family: str
     signal: str
     params: dict[str, Any]
-    tune_sharpe: float
-    hold_sharpe: float
-    hold_ret: float
-    hold_mdd: float
-    hold_trades: int
-    elapsed_sec: float
+    tune_sharpe: float | None = None
+    tune_ret: float | None = None
+    tune_mdd: float | None = None
+    tune_trades: int = 0
+    elapsed_sec: float = 0.0
+    error: str | None = None
 
 
-def _load_tickers(data_dir: Path, n: int = 10) -> list[str]:
-    uni = data_dir / "universe_liquid_runtime.json"
-    if uni.exists():
-        raw = json.loads(uni.read_text(encoding="utf-8"))
-        t = list(raw.get("tickers") or [])
-        if t:
-            return t[:n]
+def _load_tickers(data_dir: Path, n: int) -> list[str]:
+    path = data_dir / "universe_liquid_runtime.json"
+    if path.exists():
+        tickers = json.loads(path.read_text(encoding="utf-8")).get("tickers")
+        if tickers:
+            return list(tickers)[:n]
     return ["SBER", "GAZP", "LKOH", "GMKN", "ROSN", "NVTK", "MTSS", "MAGN", "ALRS", "MOEX"][:n]
 
 
-def _score_maps_from_frames(
-    frames: dict[str, pd.DataFrame],
-    tickers: list[str],
-    *,
-    sma_fast: int = 10,
-    sma_slow: int = 40,
-    don_win: int = 20,
-) -> dict[str, dict[str, np.ndarray]]:
-    alpha = {t: np.full(len(frames[t]), 0.5) for t in tickers}  # placeholder overwritten
-    mom = mom_residual_from_frames(frames, tickers, win=60)
-    sma: dict[str, np.ndarray] = {}
-    don: dict[str, np.ndarray] = {}
-    rsi: dict[str, np.ndarray] = {}
-    for t in tickers:
-        df = frames[t]
-        c = df["close"].to_numpy(np.float64)
-        n = len(c)
-        sma[t] = score_from_side(sma_cross_side(c, fast=sma_fast, slow=sma_slow))
-        high = df["high"].to_numpy(np.float64) if "high" in df.columns else c
-        low = df["low"].to_numpy(np.float64) if "low" in df.columns else c
-        if len(high) != n:
-            high = c
-        if len(low) != n:
-            low = c
-        don[t] = score_from_side(donchian_side(high, low, c, win=don_win))
-        rsi[t] = score_from_side(rsi_mean_rev_side(c))
-        # Length safety vs mom (should already match after align+reexpand)
-        if len(mom.get(t, [])) != n:
-            mom[t] = np.full(n, 0.5, dtype=np.float64)
-    return {"mom60": mom, "sma": sma, "donchian": don, "rsi": rsi, "alpha": alpha}
+def _trial_grid() -> Iterator[Trial]:
+    for signal in SIGNALS:
+        for mode, reb, count, use_meta, threshold, max_w in product(
+            ("topk", "z_sigma"), (40, 54, 80), (2, 3, 4), (False, True), (0.55, 0.65), (0.20, 0.30),
+        ):
+            if mode != "z_sigma" or count == 3:
+                yield Trial(
+                    f"engine_{mode}", signal,
+                    dict(reb=reb, k=count, meta=use_meta, meta_th=threshold, max_w=max_w),
+                )
+
+        for alloc, reb, count, use_meta, threshold in product(
+            ("z_sigma", "equal", "topk", "hrp"), (40, 54, 80), (3, 4), (False, True), (0.55, 0.65),
+        ):
+            yield Trial(
+                f"finrlx_{alloc}", signal,
+                dict(reb=reb, k=count, meta=use_meta, meta_th=threshold),
+            )
+
+        for reb, count, use_meta, threshold in product((40, 54, 80), (3, 4), (False, True), (0.55, 0.65)):
+            yield Trial(
+                "engine_finrlx", signal,
+                dict(reb=reb, k=count, meta=use_meta, meta_th=threshold, max_w=0.20),
+            )
 
 
-def _bt(
+def _simulate(
+    trial: Trial,
     frames: dict[str, pd.DataFrame],
     scores: dict[str, np.ndarray],
-    tickers: list[str],
-    eng: PortfolioEngine,
-    meta: dict[str, np.ndarray] | None = None,
-) -> dict[str, float]:
-    m = backtest_alpha_portfolio(
-        frames, scores, tickers=tickers, engine=eng, meta_scores=meta
-    )
-    return {
-        "sharpe": float(m.get("sharpe") or 0),
-        "ret": float(m.get("ret") or 0),
-        "mdd": float(m.get("max_dd") or 0),
-        "trades": float(m.get("n_trades") or 0),
-    }
-
-
-def _finrlx_bt(
-    frames: dict[str, pd.DataFrame],
-    scores: dict[str, np.ndarray],
-    tickers: list[str],
+    meta: dict[str, np.ndarray],
     *,
-    cfg: FinRLXConfig,
-    rebalance_every: int,
-    meta: dict[str, np.ndarray] | None,
-    fee: float = 0.0004,
-) -> dict[str, float]:
-    from traider.eval.metrics import summarize_equity_path
-
-    idx = None
-    for t in tickers:
-        ix = pd.DatetimeIndex(pd.to_datetime(frames[t].index))
-        idx = ix if idx is None else idx.intersection(ix)
-    idx = idx.sort_values()
-    n = len(tickers)
-    opens = np.stack(
-        [
-            frames[t].reindex(idx)["open"].to_numpy(np.float64)
-            if "open" in frames[t].columns
-            else frames[t].reindex(idx)["close"].to_numpy(np.float64)
-            for t in tickers
-        ],
-        1,
+    cost_multiplier: float = 1.0,
+) -> dict[str, Any]:
+    params = trial.params
+    execution = {key: value * cost_multiplier for key, value in EXECUTION.items()}
+    if trial.family.startswith("finrlx_"):
+        cfg = FinRLXConfig(
+            topk_long=params["k"],
+            topk_short=params["k"],
+            alloc=trial.family.removeprefix("finrlx_"),
+            use_meta=params["meta"],
+            meta_enter_th=params["meta_th"],
+            timing_floor=0.45,
+            rvol_cap=2.5,
+        )
+        engine = FinRLXResearchEngine(cfg, rebalance_every=params["reb"], **execution)
+    else:
+        engine = PortfolioEngine(
+            weight_mode=trial.family.removeprefix("engine_"),
+            topk_long=params["k"],
+            topk_short=params["k"],
+            rebalance_every=params["reb"],
+            use_meta_size=params["meta"],
+            meta_enter_th=params["meta_th"],
+            max_w=params["max_w"],
+            ignore_regime=True,
+            rank_mode=not params.get("fixed_rule", False),
+            enter_th=0.65 if params.get("fixed_rule") else 0.40,
+            exit_th=0.60 if params.get("fixed_rule") else 0.35,
+            allow_short=True,
+            leverage=1.0,
+            **execution,
+        )
+    return backtest_alpha_portfolio(
+        frames, scores, tickers=list(frames), engine=engine,
+        meta_scores=meta if params["meta"] else None, reserve_exit_cost=True,
     )
-    closes = np.stack([frames[t].reindex(idx)["close"].to_numpy(np.float64) for t in tickers], 1)
-    atr = np.stack(
-        [
-            frames[t].reindex(idx)["atr_n"].to_numpy(np.float64)
-            if "atr_n" in frames[t].columns
-            else np.full(len(idx), 0.01)
-            for t in tickers
-        ],
-        1,
-    )
-    score_mat = np.zeros((len(idx), n))
-    meta_mat = np.full((len(idx), n), 0.5)
-    for j, t in enumerate(tickers):
-        ser = pd.Series(scores[t], index=pd.DatetimeIndex(pd.to_datetime(frames[t].index)))
-        score_mat[:, j] = ser.reindex(idx).ffill().fillna(0.5).to_numpy()
-        if meta and t in meta:
-            mser = pd.Series(meta[t], index=pd.DatetimeIndex(pd.to_datetime(frames[t].index)))
-            meta_mat[:, j] = mser.reindex(idx).ffill().fillna(0.5).to_numpy()
 
-    capital = 1_000_000.0
-    equity = [capital]
-    w = np.zeros(n)
-    cs_ema = 0.0
-    trades = 0
-    for i in range(1, len(idx)):
-        r = opens[i] / np.clip(opens[i - 1], 1e-8, None) - 1.0
-        capital *= 1.0 + float(np.nansum(w * r))
-        if i % max(1, rebalance_every) == 0:
-            cs_ret = float(
-                np.nanmean(closes[i] / np.clip(closes[max(0, i - 5)], 1e-8, None) - 1.0)
-            )
-            cs_ema = 0.9 * cs_ema + 0.1 * cs_ret
-            max_rvol = float(np.nanmax(atr[i]) / (np.nanmedian(atr[i]) + 1e-8))
-            w_new = pipeline_weights(
-                score_mat[i],
-                atr[i],
-                meta_proba=meta_mat[i] if cfg.use_meta else None,
-                cs_ret_ema=cs_ema,
-                max_rvol=max_rvol,
-                cfg=cfg,
-            )
-            turn = float(np.nansum(np.abs(w_new - w)))
-            capital *= 1.0 - fee * turn
-            if turn > 1e-8:
-                trades += 1
-            w = w_new
-        equity.append(capital)
-    summ = summarize_equity_path(np.asarray(equity, dtype=np.float64), initial_capital=1_000_000.0)
-    return {
-        "sharpe": float(summ.get("sharpe") or 0),
-        "ret": float(summ.get("ret") or 0),
-        "mdd": float(summ.get("max_dd") or 0),
-        "trades": float(trades),
+
+def _rank_key(trial: Trial) -> tuple[bool, float, float, float]:
+    if trial.tune_sharpe is None or trial.tune_ret is None or trial.tune_mdd is None:
+        return (False, float("-inf"), float("-inf"), float("-inf"))
+    return trial.tune_trades > 0, trial.tune_sharpe, trial.tune_mdd, trial.tune_ret
+
+
+def _write_leaderboard(
+    out: Path, trials: list[Trial], context: dict[str, Any], *, evaluated: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ranked = sorted(trials, key=_rank_key, reverse=True)
+    family_winners: dict[str, dict[str, Any]] = {}
+    for trial in ranked:
+        if _rank_key(trial)[0]:
+            family_winners.setdefault(trial.family, asdict(trial))
+    all_trials = [asdict(trial) for trial in ranked]
+    payload = {
+        **context,
+        "ok": evaluated is not None,
+        "selection": "tune_only",
+        "n_trials": len(trials),
+        "champion": evaluated,
+        "family_winners": family_winners,
+        "top20": all_trials[:20],
+        "trials": all_trials,
+        "updated_at": pd.Timestamp.now("UTC").isoformat(),
     }
-
-
-def _replace_scores(
-    frames: dict[str, pd.DataFrame],
-    base_scores: dict[str, np.ndarray],
-    alt: dict[str, np.ndarray],
-    tickers: list[str],
-) -> dict[str, np.ndarray]:
-    out = {}
-    for t in tickers:
-        if t in alt and len(alt[t]) == len(frames[t]):
-            out[t] = alt[t]
-        else:
-            out[t] = base_scores[t]
-    return out
+    path = out / "cycle_leaderboard.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return payload
 
 
 def run_cycle(
@@ -214,308 +168,134 @@ def run_cycle(
     data_dir: str | Path = "data",
     out_dir: str | Path = "logs/frontier_cycle",
     lookback_days: int = 900,
-    holdout_months: int = 6,
+    holdout_months: int = 3,
     tune_months: int = 3,
     n_tickers: int = 10,
     max_trials: int | None = None,
 ) -> dict[str, Any]:
+    from traider.backtest.alpha_e2e import _model_selection_boundary
+
+    if tune_months <= 0 or holdout_months <= 0:
+        raise ValueError("tune_months and holdout_months must be positive")
+    if n_tickers < 2 or (max_trials is not None and max_trials < 1):
+        raise ValueError("need at least two tickers and one trial")
     data_dir = Path(data_dir)
     model_path = Path(model_path)
+    bundle = _load_bundle(model_path)
+    boundary = _model_selection_boundary(bundle)
+    if boundary is None:
+        raise RuntimeError("model has no verified selection boundary; retrain it with the current alpha pipeline")
+
+    tickers = _load_tickers(data_dir, n_tickers)
+    panel = _build_scored_panel(
+        model_path, data_dir, tickers, lookback_days=lookback_days, bundle=bundle,
+    )
+    cut = holdout_cut_ts(pd.DatetimeIndex(panel.index), holdout_months)
+    if cut is None:
+        raise RuntimeError("insufficient bars for holdout")
+    tune_start = (cut - pd.DateOffset(months=tune_months)).normalize()
+    if tune_start < boundary:
+        raise RuntimeError("tune window overlaps model fit or selection; reserve both windows when training")
+
+    eligible = _slice_panel(panel, boundary, None)
+    tuning = _slice_panel(eligible, tune_start, cut)
+    tickers = tuning["ticker"].drop_duplicates().tolist()
+    if len(tickers) < 2:
+        raise RuntimeError("need at least two tickers in the tune window")
+
+    frames, alpha = _panel_to_frames(eligible[eligible["ticker"].isin(tickers)])
+    all_scores = {
+        "alpha": alpha,
+        "mom60": mom_residual_from_frames(frames, tickers, win=60),
+        **{signal: _classic_scores(frames, tickers, signal) for signal in ("sma", "donchian", "rsi")},
+    }
+    # Meta interprets sign(score - .5). Use centered, cross-sectional ranks for
+    # alpha because its raw model score need not be a probability.
+    ranked_alpha = eligible.loc[eligible["ticker"].isin(tickers), ["ticker", "score"]].copy()
+    center = ranked_alpha.groupby(level=0)["score"].transform("median")
+    ranked_alpha["score"] = 0.5 + 0.5 * np.sign(ranked_alpha["score"] - center)
+    _, alpha_side = _panel_to_frames(ranked_alpha)
+    all_meta = {
+        signal: _meta_from_forward(frames, alpha_side if signal == "alpha" else scores, tickers)
+        for signal, scores in all_scores.items()
+    }
+
+    def window(start: pd.Timestamp, end: pd.Timestamp | None):
+        masks = {ticker: frame.index >= start for ticker, frame in frames.items()}
+        if end is not None:
+            masks = {ticker: mask & (frames[ticker].index < end) for ticker, mask in masks.items()}
+        selected_frames = {ticker: frame.loc[masks[ticker]] for ticker, frame in frames.items()}
+        return (
+            selected_frames,
+            {key: {ticker: val[ticker][masks[ticker]] for ticker in tickers} for key, val in all_scores.items()},
+            {key: {ticker: val[ticker][masks[ticker]] for ticker in tickers} for key, val in all_meta.items()},
+        )
+
+    tune_frames, tune_scores, tune_meta = window(tune_start, cut)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    tickers = _load_tickers(data_dir, n_tickers)
-
-    panel = _build_scored_panel(model_path, data_dir, tickers, lookback_days=lookback_days)
-    cut = holdout_cut_ts(pd.DatetimeIndex(pd.to_datetime(panel.index)), holdout_months)
-    if cut is None:
-        raise RuntimeError("need holdout cut")
-    tune_start = (pd.Timestamp(cut) - pd.DateOffset(months=int(tune_months))).normalize()
-    tune_panel = _slice_panel(panel, tune_start, cut)
-    hold_panel = _slice_panel(panel, cut, None)
-    if hold_panel.empty or tune_panel.empty:
-        raise RuntimeError("empty tune/hold panels")
-
-    tune_frames, tune_alpha = _panel_to_frames(tune_panel)
-    hold_frames, hold_alpha = _panel_to_frames(hold_panel)
-    tickers = list(tune_frames.keys())
-
-    # Align alternate signals on each window separately
-    tune_alts = _score_maps_from_frames(tune_frames, tickers)
-    hold_alts = _score_maps_from_frames(hold_frames, tickers)
-    tune_alts["alpha"] = tune_alpha
-    hold_alts["alpha"] = hold_alpha
-
-    # Meta proxies per signal
-    tune_meta = {k: _meta_from_forward(tune_frames, v, tickers) for k, v in tune_alts.items()}
-    hold_meta = {k: _meta_from_forward(hold_frames, v, tickers) for k, v in hold_alts.items()}
-
-    trials: list[Trial] = []
-    n_done = 0
-
-    def record(family: str, signal: str, params: dict[str, Any], tune_m, hold_m, dt: float):
-        nonlocal n_done
-        trials.append(
-            Trial(
-                family=family,
-                signal=signal,
-                params=params,
-                tune_sharpe=tune_m["sharpe"],
-                hold_sharpe=hold_m["sharpe"],
-                hold_ret=hold_m["ret"],
-                hold_mdd=hold_m["mdd"],
-                hold_trades=int(hold_m["trades"]),
-                elapsed_sec=dt,
-            )
-        )
-        n_done += 1
-        if n_done % 5 == 0 or n_done == 1:
-            _dump(out, trials, tickers, cut, tune_start)
-
-    signals = ["alpha", "mom60", "sma", "donchian", "rsi"]
-
-    # Compact but full coverage grids (tune→hold). Expand via --rounds later.
-    engine_grid = list(
-        product(
-            ["topk", "z_sigma"],
-            [40, 54, 80],
-            [2, 3, 4],
-            [False, True],
-            [0.55, 0.65],
-            [0.20, 0.30],
-        )
-    )
-    finrlx_grid = list(
-        product(
-            ["z_sigma", "equal", "topk", "hrp"],
-            [40, 54, 80],
-            [3, 4],
-            [False, True],
-            [0.55, 0.65],
-            [0.45],
-        )
-    )
-    eng_finrlx_grid = list(product([40, 54, 80], [3, 4], [False, True], [0.55, 0.65]))
-
-    # --- Engine: topk / z_sigma ---
-    for signal in signals:
-        for mode, reb, k, use_meta, th, max_w in engine_grid:
-            if max_trials is not None and n_done >= max_trials:
-                break
-            if mode == "z_sigma" and k != 3:
-                continue
-            t0 = time.time()
-            eng = PortfolioEngine(
-                weight_mode=mode,  # type: ignore[arg-type]
-                topk_long=k,
-                topk_short=k,
-                rebalance_every=reb,
-                use_meta_size=use_meta,
-                meta_enter_th=th,
-                max_w=max_w,
-                ignore_regime=True,
-                rank_mode=True,
-                allow_short=True,
-                leverage=1.0,
-                equal_weight=False,
-            )
-            tm = tune_meta[signal] if use_meta else None
-            hm = hold_meta[signal] if use_meta else None
-            try:
-                tune_m = _bt(tune_frames, tune_alts[signal], tickers, eng, tm)
-                hold_m = _bt(hold_frames, hold_alts[signal], tickers, eng, hm)
-                params_err: dict[str, Any] = {}
-            except Exception as e:
-                tune_m = hold_m = {"sharpe": -99, "ret": 0, "mdd": 0, "trades": 0}
-                params_err = {"error": str(e)[:120]}
-            record(
-                f"engine_{mode}",
-                signal,
-                {"reb": reb, "k": k, "meta": use_meta, "meta_th": th, "max_w": max_w, **params_err},
-                tune_m,
-                hold_m,
-                time.time() - t0,
-            )
-        if max_trials is not None and n_done >= max_trials:
-            break
-
-    # --- FinRL-X / HRP ---
-    for signal in signals:
-        for alloc, reb, k, use_meta, th, floor in finrlx_grid:
-            if max_trials is not None and n_done >= max_trials:
-                break
-            t0 = time.time()
-            cfg = FinRLXConfig(
-                topk_long=k,
-                topk_short=k,
-                alloc=alloc,
-                use_meta=use_meta,
-                meta_enter_th=th,
-                timing_floor=floor,
-                rvol_cap=2.5,
-            )
-            tm = tune_meta[signal] if use_meta else None
-            hm = hold_meta[signal] if use_meta else None
-            try:
-                tune_m = _finrlx_bt(
-                    tune_frames, tune_alts[signal], tickers, cfg=cfg, rebalance_every=reb, meta=tm
-                )
-                hold_m = _finrlx_bt(
-                    hold_frames, hold_alts[signal], tickers, cfg=cfg, rebalance_every=reb, meta=hm
-                )
-                err: dict[str, Any] = {}
-            except Exception as e:
-                tune_m = hold_m = {"sharpe": -99, "ret": 0, "mdd": 0, "trades": 0}
-                err = {"error": str(e)[:120]}
-            record(
-                f"finrlx_{alloc}",
-                signal,
-                {"reb": reb, "k": k, "meta": use_meta, "meta_th": th, "floor": floor, **err},
-                tune_m,
-                hold_m,
-                time.time() - t0,
-            )
-        if max_trials is not None and n_done >= max_trials:
-            break
-
-    # --- engine finrlx mode ---
-    for signal in signals:
-        for reb, k, use_meta, th in eng_finrlx_grid:
-            if max_trials is not None and n_done >= max_trials:
-                break
-            t0 = time.time()
-            eng = PortfolioEngine(
-                weight_mode="finrlx",
-                topk_long=k,
-                topk_short=k,
-                rebalance_every=reb,
-                use_meta_size=use_meta,
-                meta_enter_th=th,
-                max_w=0.2,
-                ignore_regime=True,
-                rank_mode=True,
-                allow_short=True,
-                leverage=1.0,
-            )
-            tm = tune_meta[signal] if use_meta else None
-            hm = hold_meta[signal] if use_meta else None
-            try:
-                tune_m = _bt(tune_frames, tune_alts[signal], tickers, eng, tm)
-                hold_m = _bt(hold_frames, hold_alts[signal], tickers, eng, hm)
-                err = {}
-            except Exception as e:
-                tune_m = hold_m = {"sharpe": -99, "ret": 0, "mdd": 0, "trades": 0}
-                err = {"error": str(e)[:120]}
-            record(
-                "engine_finrlx",
-                signal,
-                {"reb": reb, "k": k, "meta": use_meta, "meta_th": th, **err},
-                tune_m,
-                hold_m,
-                time.time() - t0,
-            )
-        if max_trials is not None and n_done >= max_trials:
-            break
-
-    payload = _dump(out, trials, tickers, cut, tune_start)
-    # Update paper if champion beats baseline z_sigma@54 alpha
-    champ = payload.get("champion")
-    if champ and float(champ.get("hold_sharpe") or -99) > 1.77:
-        paper = {
-            "weight_mode": "z_sigma" if "z_sigma" in champ["family"] else (
-                "finrlx" if "finrlx" in champ["family"] else "topk"
-            ),
-            "use_meta_size": bool(champ["params"].get("meta")),
-            "meta_enter_th": champ["params"].get("meta_th", 0.55),
-            "leverage": 1.0,
-            "max_w": champ["params"].get("max_w", 0.2),
-            "topk_long": champ["params"].get("k", 4),
-            "topk_short": champ["params"].get("k", 4),
-            "allow_short": True,
-            "ignore_regime": True,
-            "rebalance_every": champ["params"].get("reb", 54),
-            "weight_eps": 0.12,
-            "equal_weight": False,
-            "rank_mode": True,
-            "margin_mode": "gross",
-            "margin_budget": 1.0,
-            "default_discount": 1.0,
-            "discounts": {},
-            "signal": champ["signal"],
-            "note": (
-                f"Auto from cycle_all champion {champ['family']}/{champ['signal']} "
-                f"hold Sharpe={champ['hold_sharpe']:.3f}"
-            ),
-        }
-        if "finrlx_" in champ["family"] and champ["family"] != "engine_finrlx":
-            paper["weight_mode"] = "finrlx"
-            paper["finrlx_alloc"] = champ["family"].replace("finrlx_", "")
-        (out / "suggested_paper.json").write_text(
-            json.dumps(paper, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        payload["suggested_paper"] = paper
-    return payload
-
-
-def _dump(
-    out: Path,
-    trials: list[Trial],
-    tickers: list[str],
-    cut: Any,
-    tune_start: Any,
-) -> dict[str, Any]:
-    ranked = sorted(trials, key=lambda t: t.hold_sharpe, reverse=True)
-    # Prefer trials that also have non-terrible tune sharpe (avoid lucky holdout)
-    robust = [t for t in ranked if t.tune_sharpe > 0]
-    champ = (robust or ranked)[0] if ranked else None
-    by_family: dict[str, Trial] = {}
-    for t in ranked:
-        if t.family not in by_family:
-            by_family[t.family] = t
-    all_trials = [asdict(t) for t in ranked]
-    payload = {
-        "ok": True,
-        "n_trials": len(trials),
+    context = {
         "tickers": tickers,
+        "model_path": str(model_path),
+        "model_boundary": str(boundary),
         "tune_start": str(tune_start),
         "holdout_cut": str(cut),
-        "champion": asdict(champ) if champ else None,
-        "family_winners": {k: asdict(v) for k, v in by_family.items()},
-        "top20": all_trials[:20],
-        "trials": all_trials,
-        "updated_at": pd.Timestamp.now("UTC").isoformat(),
+        "holdout_end": str(pd.Timestamp(panel.index.max())),
+        "execution": {
+            **EXECUTION, "fill": "next_open", "liquidity": "previous_completed_bar",
+            "reserve_exit_cost": True,
+        },
+        "stress_cost_multiplier": 2.0,
     }
-    (out / "cycle_leaderboard.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    trials = []
+    for trial in islice(_trial_grid(), max_trials):
+        started = perf_counter()
+        try:
+            metrics = _simulate(trial, tune_frames, tune_scores[trial.signal], tune_meta[trial.signal])
+            values = [float(metrics[name]) for name in ("sharpe", "ret", "max_dd")]
+            if not np.all(np.isfinite(values)):
+                raise ValueError("nonfinite tune metrics")
+            trial.tune_sharpe, trial.tune_ret, trial.tune_mdd = values
+            trial.tune_trades = int(metrics["n_trades"])
+        except (ValueError, RuntimeError) as exc:
+            trial.error = str(exc)
+        trial.elapsed_sec = perf_counter() - started
+        trials.append(trial)
+        if len(trials) == 1 or len(trials) % 25 == 0:
+            _write_leaderboard(out, trials, context)
+
+    chosen = max(trials, key=_rank_key, default=None)
+    if chosen is None or not _rank_key(chosen)[0]:
+        _write_leaderboard(out, trials, context)
+        raise RuntimeError("no tune trial produced an eligible trading strategy")
+
+    hold_frames, hold_scores, hold_meta = window(cut, None)
+    hold_args = (hold_frames, hold_scores[chosen.signal], hold_meta[chosen.signal])
+    hold = _simulate(chosen, *hold_args)
+    stress = _simulate(chosen, *hold_args, cost_multiplier=2.0)
+    baseline = Trial(
+        "engine_topk", "sma",
+        dict(reb=54, k=2, meta=False, meta_th=0.55, max_w=0.25, fixed_rule=True),
     )
-    return payload
-
-
-def main() -> None:
-    import argparse
-
-    p = argparse.ArgumentParser()
-    p.add_argument("--model", default="checkpoints/alpha/alpha_rank_v3_vol.joblib")
-    p.add_argument("--data-dir", default="data")
-    p.add_argument("--out", default="logs/frontier_cycle")
-    p.add_argument("--tickers", type=int, default=10)
-    p.add_argument("--max-trials", type=int, default=None)
-    args = p.parse_args()
-    res = run_cycle(
-        model_path=args.model,
-        data_dir=args.data_dir,
-        out_dir=args.out,
-        n_tickers=args.tickers,
-        max_trials=args.max_trials,
-    )
-    print(json.dumps(res.get("champion"), ensure_ascii=False, indent=2))
-    print("--- top10 ---")
-    for i, t in enumerate(res.get("top20", [])[:10], 1):
-        print(
-            f"{i:2d}. {t['family']:18s} {t['signal']:8s} "
-            f"hold={t['hold_sharpe']:6.2f} tune={t['tune_sharpe']:6.2f} "
-            f"ret={t['hold_ret']:6.3f} {t['params']}"
-        )
+    baseline_result = _simulate(baseline, hold_frames, hold_scores["sma"], hold_meta["sma"])
+    evaluated = {
+        **asdict(chosen),
+        "hold_sharpe": hold["sharpe"],
+        "hold_ret": hold["ret"],
+        "hold_mdd": hold["max_dd"],
+        "hold_trades": hold["n_trades"],
+        "hold_days": hold["n_days"],
+        "hold_fees": hold["fees_paid"],
+        "hold_overnight_cost": hold.get("overnight_cost", 0.0),
+        "holdout_stress": {key: stress[key] for key in ("sharpe", "ret", "max_dd", "n_trades")},
+        "holdout_sma_baseline": {key: baseline_result[key] for key in ("sharpe", "ret", "max_dd", "n_trades")},
+    }
+    return _write_leaderboard(out, trials, context, evaluated=evaluated)
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    from traider.cli import main
+
+    main(["frontier-cycle", *sys.argv[1:]])

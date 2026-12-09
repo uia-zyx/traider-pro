@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from "vue"
-import { ChevronLeft, ChevronRight, Play, Sparkles, RotateCcw, LineChart, RefreshCw, Droplets } from "lucide-vue-next"
-import { useRlStore } from "@/stores/rl"
+import { ChevronLeft, ChevronRight, Play, Sparkles, RotateCcw, LineChart, RefreshCw } from "lucide-vue-next"
+import { RouterLink } from "vue-router"
 import Button from "@/components/ui/Button.vue"
 import Input from "@/components/ui/Input.vue"
 import Panel from "@/components/desk/Panel.vue"
 import Stat from "@/components/desk/Stat.vue"
+import YearTarget from "@/components/training/YearTarget.vue"
+import type { TrailingYear } from "@/lib/labQuality"
 import JobStrip from "@/components/desk/JobStrip.vue"
 import DataTable from "@/components/desk/DataTable.vue"
 import Select from "@/components/ui/Select.vue"
@@ -14,7 +16,7 @@ import ReadinessGauge from "@/components/charts/ReadinessGauge.vue"
 import BarStripChart from "@/components/charts/BarStripChart.vue"
 import TickerPicker from "@/components/TickerPicker.vue"
 import { api, type ModelInfo } from "@/lib/api"
-import { pct, tone } from "@/lib/format"
+import { num, pct, tone } from "@/lib/format"
 import { formatIc, formatSharpe } from "@/lib/labQuality"
 import { summarizeJobLogs } from "@/lib/jobLog"
 import { ensureTickersCached } from "@/lib/marketData"
@@ -29,7 +31,6 @@ import { useLabStore } from "@/stores/lab"
 
 const jobs = useJobsStore()
 const lab = useLabStore()
-const rl = useRlStore()
 
 const step = ref<WizardStep>(1)
 const chartTab = ref<"quality" | "train" | "equity">("quality")
@@ -37,14 +38,17 @@ const chartTab = ref<"quality" | "train" | "equity">("quality")
 /** Алгоритмы Lab: лучший RL note (5) | α LightGBM */
 type LabAlgo = "alpha" | "note_torch"
 const NOTE_TORCH_5 = ["MTLR", "AFKS", "MAGN", "RUAL", "AFLT"] as const
-const labAlgo = ref<LabAlgo>("note_torch")
+const labAlgo = ref<LabAlgo>("alpha")
 const algoOptions = [
-  { value: "note_torch", label: "Умная модель" },
-  { value: "alpha", label: "Классическая" },
+  { value: "note_torch", label: "NoteTorch · имитация и RL" },
+  { value: "alpha", label: "LightGBM · ранжирование" },
 ]
 
 const screenBusy = ref(false)
 const screenError = ref("")
+const screenMessage = ref("")
+const preparing = ref(false)
+const trainError = ref("")
 const screenInterval = ref<"1h" | "1d">("1h")
 const screenTopN = ref(15)
 const screenMinVal = ref(5_000_000)
@@ -123,6 +127,8 @@ _from.setMonth(_from.getMonth() - 6)
 const simFrom = ref(isoDay(_from))
 const simTo = ref(isoDay(_today))
 const simBusy = ref(false)
+const simLeverage = ref(1)
+const simAutoLeverage = ref(false)
 const simError = ref("")
 const simMetrics = shallowRef<Record<string, unknown> | null>(null)
 const simRunId = ref("")
@@ -132,15 +138,66 @@ const modelOptions = computed(() =>
   models.value.map((m) => ({ value: m.id, label: m.name || m.id })),
 )
 
-const busy = computed(() => lab.busy || screenBusy.value || simBusy.value)
+const busy = computed(() => lab.busy || screenBusy.value || simBusy.value || preparing.value)
 const ready = computed(() => lab.readiness)
 const sum = computed(() => lab.summary)
+const sharpeGoal = computed(() => `Цель Sharpe ${sum.value?.target_sharpe_min ?? 5}–${sum.value?.target_sharpe_max ?? 10}`)
+const sharpeStatus = computed(() => {
+  const summary = sum.value
+  if (summary?.target_status === "below") return "Ниже цели"
+  if (summary?.target_status === "reached") {
+    return (summary.oos_sharpe ?? 0) > (summary.target_sharpe_max ?? 10) ? "Выше диапазона" : "В целевом диапазоне"
+  }
+  return "Недостаточно данных"
+})
+const validAlphaWindow = computed(() => Number.isInteger(lab.lookbackDays) && lab.lookbackDays >= 60
+  && Number.isInteger(lab.holdoutMonths) && lab.holdoutMonths >= 1
+  && Number.isInteger(lab.horizon) && lab.horizon >= 6
+  && lab.lookbackDays > lab.holdoutMonths * 31 + 30)
+const canTrain = computed(() => lab.tickers.length >= 2 && (
+  labAlgo.value === "note_torch"
+    ? Number.isInteger(lab.holdoutMonths) && lab.holdoutMonths >= 1
+    : validAlphaWindow.value
+))
+
+type NoteResult = {
+  holdout?: { trailing_year?: TrailingYear | null; ret?: number; sharpe?: number; n_days?: number; max_dd?: number; n_trades?: number }
+  best_val?: { ret?: number; sharpe?: number; conf_thresh?: number; sticky_every?: number }
+  evaluation_protocol?: { sharpe_target?: [number, number]; policy_holdout_evaluations?: number }
+}
+const noteResult = shallowRef<NoteResult | null>(null)
+const noteTarget = computed(() => {
+  const target = noteResult.value?.evaluation_protocol?.sharpe_target
+  const score = noteResult.value?.holdout?.sharpe
+  if (!target || score == null || !Number.isFinite(score)) return null
+  const [min, max] = target
+  return `Цель Sharpe ${min}–${max} · ${score < min ? "Ниже цели" : score > max ? "Выше диапазона" : "В целевом диапазоне"}`
+})
+const noteResultError = ref("")
+const noteLoading = ref(false)
+const recentNote = computed(() => jobs.jobs.find((job) => job.type === "train_note_torch" && job.status === "completed")?.id)
+watch([labAlgo, recentNote], async ([algo, id], _, onCleanup) => {
+  let stale = false
+  onCleanup(() => { stale = true })
+  noteResult.value = null
+  noteResultError.value = ""
+  noteLoading.value = algo === "note_torch" && Boolean(id)
+  if (algo !== "note_torch" || !id) return
+  try {
+    const result = await api.jobResult(id)
+    if (!stale) noteResult.value = result as NoteResult
+  } catch (e) {
+    if (!stale) noteResultError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (!stale) noteLoading.value = false
+  }
+}, { immediate: true })
 
 const trainSummary = computed(() => summarizeJobLogs(jobs.logLines))
 const trainPoints = computed(() => trainSummary.value.points)
 
 const stepOk = computed(() =>
-  canLeaveStep(step.value, {
+  step.value === 2 ? canTrain.value : canLeaveStep(step.value, {
     tickers: lab.tickers,
     lookbackDays: lab.lookbackDays,
     intervalMinutes: 10,
@@ -175,11 +232,15 @@ function back() {
 
 async function ensureTrainData() {
   if (!lab.tickers.length) return
-  await ensureTickersCached(lab.tickers, {
+  const result = await ensureTickersCached(lab.tickers, {
     lookback_days: lab.lookbackDays,
     interval: 10,
     source: "moex",
   })
+  if (result.failed.length) {
+    const detail = result.failed.map(({ ticker, error }) => `${ticker} · ${error}`).join(", ")
+    throw new Error(`Свечи недоступны для ${detail}`)
+  }
 }
 
 function toggleScreenTicker(t: string) {
@@ -191,18 +252,19 @@ function toggleScreenTicker(t: string) {
 async function runMoexScreen() {
   screenBusy.value = true
   screenError.value = ""
+  screenMessage.value = ""
   try {
     const res = await api.pipelineScreen({
       top_n: screenTopN.value,
       interval: screenInterval.value,
       min_valtoday: screenMinVal.value,
       min_bars: screenInterval.value === "1d" ? 60 : 80,
-      force_board: true,
+      force_board: false,
       apply: false,
     })
     screenRows.value = (res.screen || []) as ScreenRow[]
     const picked = (res.tickers || []).map(String)
-    if (picked.length >= 2) lab.tickers = picked
+    screenMessage.value = picked.length ? `Предложено бумаг: ${picked.length}` : "Подходящих бумаг не найдено."
   } catch (e) {
     screenError.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -217,12 +279,14 @@ async function applyScreenToPrefs() {
   }
   screenBusy.value = true
   screenError.value = ""
+  screenMessage.value = ""
   try {
     await api.pipelineApply({
       tickers: [...lab.tickers],
       also_watch: false,
       default_signal: labAlgo.value === "note_torch" ? "note_torch" : "alpha",
     })
+    screenMessage.value = "Настройки торговли обновлены."
     try {
       sessionStorage.setItem("traider.lab.algo", labAlgo.value)
     } catch {
@@ -235,43 +299,43 @@ async function applyScreenToPrefs() {
   }
 }
 
-async function startTrain() {
-  if (busy.value || lab.tickers.length < 2) return
+async function runTraining(walkForwardOnly = false) {
+  if (busy.value || !canTrain.value) return
+  preparing.value = true
+  trainError.value = ""
   chartTab.value = "train"
-  if (labAlgo.value === "note_torch") {
-    // Best study: BC→RPPO on 5 tickers (holdout ~+42.7%)
-    const tickers =
-      lab.tickers.length >= 2 ? [...lab.tickers] : [...NOTE_TORCH_5]
-    jobs.clearLogs()
-    await jobs.start("train_note_torch", {
-      tickers,
-      experiment_dir: "experiments/study_note_torch_5",
-    })
-    return
-  }
   try {
-    await ensureTrainData()
-  } catch {
-    /* use cache */
+    if (labAlgo.value === "note_torch") {
+      await jobs.start("train_note_torch", {
+        tickers: [...lab.tickers],
+        holdout_months: lab.holdoutMonths,
+        experiment_dir: "experiments/study_note_torch_5",
+      })
+    } else {
+      await ensureTrainData()
+      if (walkForwardOnly) await lab.startWalkForward()
+      else await lab.startPipeline()
+    }
+  } catch (e) {
+    trainError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    preparing.value = false
   }
-  await lab.startPipeline()
 }
 
-async function startWfOnly() {
-  if (busy.value || lab.tickers.length < 2) return
-  if (labAlgo.value === "note_torch") {
-    // note_torch считает holdout внутри run.py
-    step.value = 3
-    return
+async function loadScreen() {
+  try {
+    const result = await api.pipelineStatus()
+    if (!screenRows.value.length) screenRows.value = (result.speculate?.screen ?? []) as ScreenRow[]
+  } catch (e) {
+    if (!screenBusy.value) screenError.value = e instanceof Error ? e.message : String(e)
   }
-  chartTab.value = "quality"
-  await lab.startWalkForward()
 }
 
 async function loadModels() {
   try {
     models.value = await api.listModels("alpha")
-    if (!modelId.value && models.value.length) modelId.value = models.value[0].id
+    if (!models.value.some((m) => m.id === modelId.value)) modelId.value = models.value[0]?.id ?? ""
   } catch {
     models.value = []
   }
@@ -290,6 +354,10 @@ async function runSimulation() {
     simError.value = "Для умной модели результат уже в журнале обучения. Классическую можно прогнать здесь."
     return
   }
+  if (!simAutoLeverage.value && (!Number.isFinite(simLeverage.value) || simLeverage.value < 1 || simLeverage.value > 50)) {
+    simError.value = "Укажите плечо от 1× до 50×."
+    return
+  }
   if (!modelId.value) {
     simError.value = "Выберите сохранённую модель"
     return
@@ -297,6 +365,7 @@ async function runSimulation() {
   simBusy.value = true
   simError.value = ""
   simMetrics.value = null
+  simRunId.value = ""
   try {
     const m = models.value.find((x) => x.id === modelId.value)
     const res = await api.autoLiveSimulate({
@@ -306,7 +375,8 @@ async function runSimulation() {
       tickers: [...lab.tickers],
       signal: "alpha",
       lookback_days: lab.lookbackDays,
-      auto_leverage: true,
+      auto_leverage: simAutoLeverage.value,
+      leverage: simAutoLeverage.value ? undefined : simLeverage.value,
     })
     simRunId.value = res.run_id || ""
     simMetrics.value = (res.metrics as Record<string, unknown>) || null
@@ -319,29 +389,21 @@ async function runSimulation() {
 
 function simNum(key: string): string {
   const v = simMetrics.value?.[key]
-  const n = typeof v === "number" ? v : Number(v)
+  const n = typeof v === "number" ? v : NaN
   if (!Number.isFinite(n)) return "—"
   if (key === "ret" || key === "max_dd") return `${(n * 100).toFixed(1)}%`
   if (key === "sharpe") return n.toFixed(2)
   return String(Math.round(n))
 }
 
-async function squeezeRl() {
-  await rl.squeezeJuice()
-}
-
 onMounted(async () => {
-  await Promise.all([lab.init(), rl.init()])
-  await loadModels()
+  await Promise.all([lab.init(), loadModels(), loadScreen()])
   if (jobs.running) chartTab.value = "train"
   try {
     const s = sessionStorage.getItem("traider.lab.step")
-    if (s) step.value = clampStep(Number(s) as WizardStep)
+    if (s) step.value = clampStep(Number(s))
     const a = sessionStorage.getItem("traider.lab.algo")
     if (a === "alpha" || a === "note_torch") labAlgo.value = a
-    if (labAlgo.value === "note_torch" && lab.tickers.length < 2) {
-      lab.tickers = [...NOTE_TORCH_5]
-    }
   } catch {
     /* ignore */
   }
@@ -353,12 +415,10 @@ watch(labAlgo, (a) => {
   } catch {
     /* ignore */
   }
-  if (a === "note_torch" && lab.tickers.length < 2) {
-    lab.tickers = [...NOTE_TORCH_5]
-  }
 })
 
 watch(step, (s) => {
+  if (s === 4) void loadModels()
   try {
     sessionStorage.setItem("traider.lab.step", String(s))
   } catch {
@@ -390,18 +450,13 @@ watch(step, (s) => {
           data-testid="lab-algo"
         />
       </label>
-      <div class="grid min-w-[320px] flex-1 grid-cols-3 gap-3 sm:max-w-xl" data-testid="lab-metrics">
+      <RouterLink to="/rl" class="self-center text-sm font-medium text-primary hover:underline">Обучение RL</RouterLink>
+      <div v-if="labAlgo === 'alpha'" class="grid w-full grid-cols-2 gap-3 sm:flex-1 sm:grid-cols-3" data-testid="lab-metrics">
         <Stat
-          label="WF Sharpe"
-          :value="formatSharpe(sum?.blend_sharpe ?? sum?.mean_sharpe)"
-          :tone="tone(sum?.blend_sharpe ?? sum?.mean_sharpe)"
-          :hint="
-            sum?.blend_sharpe != null
-              ? `blend ${formatSharpe(sum.blend_sharpe)} · alpha ${formatSharpe(sum.mean_sharpe)}`
-              : sum?.n_folds
-                ? `${sum.n_folds} тест. месяцев`
-                : 'ещё нет WF'
-          "
+          label="Sharpe вне обучения"
+          :value="formatSharpe(sum?.oos_sharpe)"
+          :tone="tone(sum?.oos_sharpe)"
+          :hint="`${sharpeGoal} · ${sharpeStatus}`"
         />
         <Stat
           label="Rank IC"
@@ -418,6 +473,7 @@ watch(step, (s) => {
       </div>
     </div>
 
+    <YearTarget v-if="labAlgo === 'alpha'" :metrics="sum?.trailing_year" />
     <div class="grid grid-cols-2 gap-1 rounded-md border border-border p-1 sm:grid-cols-4 lg:max-w-3xl" data-testid="wizard-steps">
       <button
         v-for="s in WIZARD_STEPS"
@@ -426,6 +482,7 @@ watch(step, (s) => {
         class="rounded px-2 py-1.5 text-center transition-colors"
         :data-testid="`wizard-step-${s.id}`"
         :class="step === s.id ? 'bg-primary/15 text-primary' : 'text-muted-foreground'"
+        :aria-current="step === s.id ? 'step' : undefined"
         @click="step = s.id"
       >
         <span class="block text-[11px] uppercase tracking-wide">{{ s.id }}. {{ s.title }}</span>
@@ -480,7 +537,12 @@ watch(step, (s) => {
               выбрано {{ lab.tickers.length }} · алгоритм сверху
             </span>
           </div>
-          <p v-if="screenError" class="mb-2 text-xs text-destructive">{{ screenError }}</p>
+          <p v-if="screenError" class="mb-2 text-xs text-destructive" role="alert">{{ screenError }}</p>
+          <p v-if="screenMessage" class="mb-2 text-xs text-muted-foreground" role="status">{{ screenMessage }}</p>
+          <Button
+            v-if="screenRows.length" type="button" size="sm" variant="outline" class="mb-2"
+            @click="lab.tickers = screenRows.map((row) => row.ticker)"
+          >Выбрать результаты скрининга</Button>
           <DataTable
             v-if="screenTable.length"
             class="mb-3 max-h-64"
@@ -492,15 +554,23 @@ watch(step, (s) => {
           />
           <TickerPicker
             v-model="lab.tickers"
+            :auto-defaults="false"
             :lookback-days="lab.lookbackDays"
             :interval="10"
             label="Или вручную"
-            hint="Нужно ≥2 бумаги. Клик по строке таблицы тоже переключает выбор."
+            hint="Выберите или добавьте от двух бумаг. Модель использует весь выбранный список."
           />
         </Panel>
 
         <Panel v-else-if="step === 2" title="2 · Окно оценки" data-testid="wizard-panel-2">
-          <div class="space-y-3">
+          <div v-if="labAlgo === 'note_torch'" class="space-y-2">
+            <label class="block max-w-[14rem] text-xs text-muted-foreground">
+              Итоговый тест, месяцев
+              <Input v-model.number="lab.holdoutMonths" type="number" min="1" class="mt-1" />
+            </label>
+            <p class="text-xs text-muted-foreground">Для проверки годовой цели выберите 12 месяцев и загрузите историю с запасом на обучение.</p>
+          </div>
+          <div v-else class="space-y-3">
             <div class="grid grid-cols-2 gap-3 md:grid-cols-3">
               <label class="text-[10px] uppercase text-muted-foreground">
                 История дн.
@@ -517,7 +587,7 @@ watch(step, (s) => {
                 <Input
                   v-model.number="lab.holdoutMonths"
                   type="number"
-                  min="0"
+                  min="1"
                   class="mt-1"
                   data-testid="holdout-months"
                 />
@@ -534,7 +604,7 @@ watch(step, (s) => {
               </label>
             </div>
             <p class="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
-              Окно июнь–дек 2026 уже «сожжено» отбором. Чистая проверка — nested WF до 2026-06 и paper вперёд.
+              Walk-forward оценивает модель по периодам за пределами обучения. Для следующей независимой проверки используйте ещё не просмотренный период.
             </p>
             <Button type="button" variant="secondary" size="sm" data-testid="time-auto" @click="applyAutoOptimum">
               <Sparkles class="h-3.5 w-3.5" /> Авто-окно (1500д / h54)
@@ -544,23 +614,22 @@ watch(step, (s) => {
 
         <Panel
           v-else-if="step === 3"
-          :title="labAlgo === 'note_torch' ? '3 · Обучение' : '3 · Обучение'"
+          title="3 · Обучение"
           data-testid="wizard-panel-3"
         >
           <template v-if="labAlgo === 'note_torch'">
             <p class="mb-3 text-[11px] text-muted-foreground">
-              Сначала модель учится выжимать доход по выбранным бумагам, затем —
-              не отдавать депозит на своих ошибках. Число бумаг любое от 2.
+              Сначала NoteTorch обучается имитации базовой стратегии, затем уточняет политику методом RL.
             </p>
             <div class="mt-3 flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
-                :disabled="busy || lab.tickers.length < 2"
+                :disabled="busy || !canTrain"
                 data-testid="start-train"
-                @click="startTrain"
+                @click="runTraining()"
               >
                 <Play class="h-3.5 w-3.5" />
-                Обучить · {{ lab.tickers.length }} бумаг
+                {{ preparing ? "Подготовка…" : `Обучить · ${lab.tickers.length} бумаг` }}
               </Button>
               <Button
                 type="button"
@@ -592,7 +661,7 @@ watch(step, (s) => {
             <div class="grid gap-2 text-xs text-muted-foreground">
               <label class="flex items-center gap-2">
                 <input v-model="lab.volScale" type="checkbox" class="rounded border-border" data-testid="vol-scale" />
-                Учитывать волатильность в метках
+                Учитывать волатильность в метках walk-forward
               </label>
               <p>Обучение → проверка на истории → симуляция.</p>
             </div>
@@ -600,37 +669,39 @@ watch(step, (s) => {
             <div class="mt-3 flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
-                :disabled="busy || lab.tickers.length < 2"
+                :disabled="busy || !canTrain"
                 data-testid="start-train"
-                @click="startTrain"
+                @click="runTraining()"
               >
                 <Play class="h-3.5 w-3.5" />
-                Обучить · {{ lab.tickers.length }}
+                {{ preparing ? "Подготовка…" : `Обучить · ${lab.tickers.length} бумаг` }}
               </Button>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                :disabled="busy || lab.tickers.length < 2"
+                :disabled="busy || !canTrain"
                 data-testid="start-wf"
-                @click="startWfOnly"
+                @click="runTraining(true)"
               >
                 <LineChart class="h-3.5 w-3.5" />
                 Только WF
               </Button>
               <span class="text-[11px] text-muted-foreground">{{ lab.tickers.length }} бумаг · h{{ lab.horizon }}</span>
             </div>
+            <p v-if="!validAlphaWindow" class="mt-2 text-xs text-muted-foreground">Проверьте длину истории, тестовое окно и горизонт на шаге «Окно».</p>
             <p v-if="sum?.blend_sharpe != null" class="mt-2 text-[11px] text-muted-foreground">
               Blend с трендом (equal risk): Sharpe
               <span class="font-medium text-foreground">{{ formatSharpe(sum.blend_sharpe) }}</span>
               <span v-if="sum.blend_criterion"> · гейт ≥1 ✓</span>
             </p>
           </template>
+          <p v-if="trainError" class="mt-2 text-xs text-destructive" role="alert">{{ trainError }}</p>
         </Panel>
 
         <Panel v-else title="4 · Симуляция по датам" data-testid="wizard-panel-4">
           <p class="mb-3 text-[11px] text-muted-foreground">
-            Проверка стратегии на выбранных датах. Живая работа — в «Торговле».
+            Выбранные даты могут пересекаться с обучением модели. Независимую оценку смотрите в отчёте walk-forward.
           </p>
           <div class="grid gap-3 sm:grid-cols-2">
             <label class="text-[10px] uppercase text-muted-foreground sm:col-span-2">
@@ -648,21 +719,31 @@ watch(step, (s) => {
               v-else
               class="rounded-md border border-border bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground sm:col-span-2"
             >
-              После обучения итог (доход и просадка) появится в журнале задачи.
+              Последний доступный отчёт NoteTorch показан рядом с журналом обучения.
             </p>
-            <label class="text-[10px] uppercase text-muted-foreground">
+            <label v-if="labAlgo === 'alpha'" class="text-[10px] uppercase text-muted-foreground">
               С
               <Input v-model="simFrom" type="date" class="mt-1" data-testid="lab-sim-from" />
             </label>
-            <label class="text-[10px] uppercase text-muted-foreground">
+            <label v-if="labAlgo === 'alpha'" class="text-[10px] uppercase text-muted-foreground">
               По
               <Input v-model="simTo" type="date" class="mt-1" data-testid="lab-sim-to" />
             </label>
           </div>
-          <div class="mt-3 flex flex-wrap items-center gap-2">
+          <div v-if="labAlgo === 'alpha'" class="mt-3 flex flex-wrap items-end gap-3">
+            <label class="space-y-1 text-xs text-muted-foreground">
+              <span>Плечо</span>
+              <Input v-model.number="simLeverage" type="number" min="1" max="50" step="0.1" :disabled="simAutoLeverage || simBusy" />
+            </label>
+            <label class="flex items-center gap-2 py-1 text-sm">
+              <input v-model="simAutoLeverage" type="checkbox" :disabled="simBusy" />
+              Подбирать плечо автоматически
+            </label>
+          </div>
+          <div v-if="labAlgo === 'alpha'" class="mt-3 flex flex-wrap items-center gap-2">
             <Button
               size="sm"
-              :disabled="simBusy || lab.tickers.length < 2"
+              :disabled="simBusy || lab.tickers.length < 2 || !modelId"
               data-testid="lab-sim-run"
               @click="runSimulation"
             >
@@ -679,34 +760,11 @@ watch(step, (s) => {
             <Stat label="Сделок" :value="simNum('n_trades')" />
           </div>
 
-          <div class="mt-4 border-t border-border pt-3">
-            <p class="mb-2 text-[11px] text-muted-foreground">
-              После RL-sweep: выжать соки — best.json, рецепт для торговли, backtest лучшего.
-            </p>
-            <div class="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                :disabled="rl.squeezeBusy || rl.busy"
-                data-testid="lab-rl-squeeze"
-                @click="squeezeRl"
-              >
-                <Droplets class="h-3.5 w-3.5" />
-                {{ rl.squeezeBusy ? "Выжимаем…" : "Выжать RL" }}
-              </Button>
-              <span v-if="rl.board.length" class="text-[11px] text-muted-foreground">
-                {{ rl.board.length }} RL · best {{ rl.best?.ticker || "—" }}
-              </span>
-            </div>
-            <p v-if="rl.error" class="mt-2 text-xs text-destructive">{{ rl.error }}</p>
-            <ul
-              v-if="rl.squeezeResult?.next_steps"
-              class="mt-2 list-inside list-disc text-[11px] text-muted-foreground"
-            >
-              <li v-for="(s, i) in (rl.squeezeResult.next_steps as string[])" :key="i">{{ s }}</li>
-            </ul>
-          </div>
+          <RouterLink
+            v-if="simRunId"
+            :to="{ path: '/sim', query: { id: simRunId } }"
+            class="mt-3 inline-block text-sm text-primary hover:underline"
+          >Открыть отчёт симуляции</RouterLink>
         </Panel>
 
         <div class="flex max-w-xs gap-1.5">
@@ -735,8 +793,8 @@ watch(step, (s) => {
       </div>
 
       <div class="flex min-w-0 flex-col gap-3">
-        <Panel title="Качество обучения" body-class="!pt-2">
-          <div class="mb-2 flex flex-wrap gap-1 border-b border-border pb-2">
+        <Panel :title="labAlgo === 'alpha' ? 'Качество LightGBM' : 'Ход обучения NoteTorch'" body-class="!pt-2">
+          <div v-if="labAlgo === 'alpha'" class="mb-2 flex flex-wrap gap-1 border-b border-border pb-2">
             <button
               type="button"
               class="rounded px-2.5 py-1 text-xs transition-colors"
@@ -766,7 +824,13 @@ watch(step, (s) => {
             </button>
           </div>
 
-          <div v-if="chartTab === 'quality'" class="space-y-4">
+          <div v-if="labAlgo === 'alpha' && chartTab === 'quality'" class="space-y-4">
+            <div v-if="sum?.oos_days != null" class="text-xs text-muted-foreground">
+              <p>Покрытие теста · {{ sum.oos_days }} дн. · {{ sum.oos_trades ?? '—' }} сделок · {{ sum.oos_folds ?? '—' }} фолдов</p>
+              <p v-if="sum.target_min_days != null" class="mt-1">
+                Минимум для оценки цели · {{ sum.target_min_days }} дн. · {{ sum.target_min_trades }} сделок · {{ sum.target_min_folds }} фолдов
+              </p>
+            </div>
             <ReadinessGauge
               v-if="ready"
               :score="ready.score"
@@ -803,7 +867,7 @@ watch(step, (s) => {
             </div>
           </div>
 
-          <div v-else-if="chartTab === 'train'" class="space-y-3">
+          <div v-else-if="labAlgo === 'note_torch' || chartTab === 'train'" class="space-y-3">
             <div>
               <p class="mb-1 text-[10px] uppercase tracking-wide text-muted-foreground">
                 Живой лог · validation (если есть точки агентов) / прогресс job
@@ -811,7 +875,7 @@ watch(step, (s) => {
               <TrainProgressChart :points="trainPoints" metric="val" :height="170" />
             </div>
             <div
-              v-if="lab.quality?.charts.cv_rank_ics?.length"
+              v-if="labAlgo === 'alpha' && lab.quality?.charts.cv_rank_ics?.length"
               class="rounded-md border border-border bg-muted/20 px-3 py-2"
             >
               <p class="text-[10px] uppercase text-muted-foreground">CV rank IC по фолдам обучения</p>
@@ -824,7 +888,7 @@ watch(step, (s) => {
               class="max-h-40 overflow-auto rounded-md bg-muted/40 p-2 text-[10px] leading-relaxed text-muted-foreground"
             >{{ jobs.logLines.slice(-40).join("\n") }}</pre>
             <p v-else class="py-8 text-center text-sm text-muted-foreground">
-              Запустите обучение — здесь появится лог LightGBM / WF
+              Здесь появится журнал выбранной задачи обучения
             </p>
           </div>
 
@@ -846,7 +910,27 @@ watch(step, (s) => {
           </div>
         </Panel>
 
-        <Panel title="Тестовые месяцы WF" body-class="!p-0" data-testid="lab-board">
+        <Panel v-if="labAlgo === 'note_torch'" title="Отложенный тест NoteTorch">
+          <template v-if="noteResult?.holdout">
+            <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <Stat label="Sharpe" :value="num(noteResult.holdout.sharpe)" :tone="tone(noteResult.holdout.sharpe)" />
+              <Stat label="Доходность" :value="pct(noteResult.holdout.ret)" :tone="tone(noteResult.holdout.ret)" />
+              <Stat label="Макс. просадка" :value="pct(noteResult.holdout.max_dd)" />
+              <Stat label="Сделок" :value="num(noteResult.holdout.n_trades, 0)" />
+            </div>
+            <p v-if="noteResult.evaluation_protocol" class="mt-3 text-xs text-muted-foreground">
+              {{ num(noteResult.holdout.n_days, 0) }} торговых дней · Sharpe валидации {{ num(noteResult.best_val?.sharpe) }}
+              · порог уверенности {{ num(noteResult.best_val?.conf_thresh) }} · проверка сигнала каждые {{ num(noteResult.best_val?.sticky_every, 0) }} баров
+            </p>
+            <YearTarget :metrics="noteResult.holdout.trailing_year" />
+            <p v-else class="mt-3 text-xs text-muted-foreground">Для этого отчёта протокол оценки не записан.</p>
+            <p v-if="noteTarget" class="mt-2 text-xs font-medium">{{ noteTarget }}</p>
+          </template>
+          <p v-else-if="noteResultError" class="text-xs text-destructive" role="alert">{{ noteResultError }}</p>
+          <p v-else class="text-sm text-muted-foreground">{{ noteLoading ? "Загружаем отчёт…" : "Завершённых прогонов пока нет." }}</p>
+        </Panel>
+
+        <Panel v-if="labAlgo === 'alpha'" title="Тестовые месяцы WF" body-class="!p-0" data-testid="lab-board">
           <div class="max-h-[min(50vh,480px)] divide-y divide-border overflow-auto">
             <button
               v-for="row in lab.board"
@@ -878,7 +962,15 @@ watch(step, (s) => {
             </p>
           </div>
         </Panel>
-        <p v-if="lab.error" class="text-sm text-destructive">{{ lab.error }}</p>
+        <Panel v-if="labAlgo === 'alpha' && lab.selectedRow" :title="`Фолд · ${lab.selectedRow.period}`">
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <Stat label="Sharpe" :value="num(lab.selectedRow.sharpe)" :tone="tone(lab.selectedRow.sharpe)" />
+            <Stat label="Доходность" :value="pct(lab.selectedRow.ret)" :tone="tone(lab.selectedRow.ret)" />
+            <Stat label="Макс. просадка" :value="pct(lab.selectedRow.max_dd)" />
+            <Stat label="Сделок" :value="num(lab.selectedRow.n_trades, 0)" />
+          </div>
+        </Panel>
+        <p v-if="labAlgo === 'alpha' && lab.error" class="text-sm text-destructive">{{ lab.error }}</p>
       </div>
     </div>
   </div>

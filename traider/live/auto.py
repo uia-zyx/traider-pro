@@ -136,6 +136,11 @@ def _merge_signal_portfolio(signal_id: str | None, portfolio_cfg: dict[str, Any]
             "margin_budget",
             "leverage",
             "weight_eps",
+            "fee_rate",
+            "slippage",
+            "max_bar_participation",
+            "overnight_borrow_rate",
+            "overnight_short_rate",
         ):
             if k in file_cfg:
                 cfg[k] = file_cfg[k]
@@ -179,6 +184,9 @@ def _engine_from_cfg(cfg: dict[str, Any]) -> PortfolioEngine:
         "discounts",
         "fee_rate",
         "slippage",
+        "max_bar_participation",
+        "overnight_borrow_rate",
+        "overnight_short_rate",
     )
     kw = {k: cfg[k] for k in keys if k in cfg}
     eng = PortfolioEngine(**kw)

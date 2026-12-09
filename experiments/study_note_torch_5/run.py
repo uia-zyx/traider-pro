@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Note-arch RPPO: BC pretrain → PPO, val checkpoint, conf sweep. No traider."""
+"""Note-arch RPPO: BC pretrain, PPO, validation selection and fixed holdout."""
 from __future__ import annotations
 
 import gc
@@ -17,13 +17,14 @@ from torch.distributions import Categorical
 
 
 def _cuda_cleanup() -> None:
+    if not torch.cuda.is_available():
+        return
     gc.collect()
-    if torch.cuda.is_available():
-        try:
-            torch.cuda.synchronize()
-        except Exception:
-            pass
-        torch.cuda.empty_cache()
+    try:
+        torch.cuda.synchronize()
+    except Exception:
+        pass
+    torch.cuda.empty_cache()
 
 
 def _is_oom(err: BaseException) -> bool:
@@ -36,25 +37,106 @@ WORK = Path(__file__).resolve().parent
 if str(WORK) not in sys.path:
     sys.path.insert(0, str(WORK))
 
-from features import FEATURE_NAMES, build_panel
-from note_arch import MultiAssetTradingNet, VectorizedMoexEnv
+from features import FEATURE_NAMES, build_execution_panel
+from note_arch import MultiAssetTradingNet, VectorizedMoexEnv, next_open_pnl
+
+
+MIN_ACTIVE_BAR_FRAC = 0.02
+MIN_TRADES = 2
+MAX_VALIDATION_DRAWDOWN = 0.22
+SHARPE_TARGET = (5.0, 10.0)
 
 
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _summarize_equity(equity: list[float]) -> dict:
+def _summarize_equity(equity: list[float], day_ids: np.ndarray | None = None) -> dict:
     eq = np.asarray(equity, dtype=np.float64)
-    if len(eq) < 3:
-        return {"ret": 0.0, "sharpe": 0.0, "max_dd": 0.0, "n_bars": 0}
     ret = float(eq[-1] / eq[0] - 1.0)
-    rets = np.diff(eq) / np.clip(eq[:-1], 1e-12, None)
-    mu, sd = float(rets.mean()), float(rets.std() + 1e-12)
-    sharpe = mu / sd * math.sqrt(39.0 * 252)
+    if day_ids is None:
+        marked = eq
+        scale = 1.0
+    else:
+        if len(day_ids) != len(eq) - 1:
+            raise ValueError("one session required per realized equity mark")
+        day_end = np.r_[day_ids[1:] != day_ids[:-1], True] if len(day_ids) else []
+        marked = np.r_[eq[0], eq[1:][day_end]]
+        scale = math.sqrt(252.0)
+    previous = marked[:-1]
+    rets = np.divide(
+        np.diff(marked), previous, out=np.zeros_like(previous), where=previous > 0
+    )
+    sd = float(rets.std(ddof=1)) if len(rets) >= 2 else 0.0
+    sharpe = float(rets.mean() / sd * scale) if sd > 1e-12 else 0.0
     peak = np.maximum.accumulate(eq)
     dd = float(((eq - peak) / peak).min())
-    return {"ret": ret, "sharpe": sharpe, "max_dd": dd, "n_bars": int(len(eq) - 1)}
+    return {
+        "ret": ret,
+        "sharpe": sharpe,
+        "max_dd": dd,
+        "n_bars": len(eq) - 1,
+        "n_days": len(rets) if day_ids is not None else None,
+    }
+
+
+def _session_ids(times) -> np.ndarray:
+    import pandas as pd
+
+    idx = pd.DatetimeIndex(times)
+    if idx.tz is not None:
+        idx = idx.tz_convert("Europe/Moscow").tz_localize(None)
+    return idx.to_numpy(dtype="datetime64[D]")
+
+
+def _borrow_fractions(day_ids: np.ndarray, annual_rate: float) -> np.ndarray:
+    days_passed = np.diff(day_ids, prepend=day_ids[0]).astype("timedelta64[D]").astype(float)
+    return days_passed * annual_rate / 365.0
+
+
+def _split_indices(
+    day_ids: np.ndarray,
+    *,
+    holdout_frac: float,
+    holdout_months: int | None = None,
+    val_frac: float,
+    window: int,
+    episode: int,
+) -> tuple[int, int]:
+    if not 0 < val_frac < 1:
+        raise ValueError("val_frac must be between 0 and 1")
+    n = len(day_ids)
+    if not n:
+        raise ValueError("no aligned NoteTorch bars")
+    if holdout_months is None:
+        if not 0 < holdout_frac < 1:
+            raise ValueError("holdout_frac must be between 0 and 1")
+        test_idx = int(n * (1.0 - holdout_frac))
+        if not 0 < test_idx < n:
+            raise ValueError("holdout_frac leaves an empty NoteTorch split")
+        cut_h = int(np.searchsorted(day_ids, day_ids[test_idx]))
+    else:
+        import pandas as pd
+
+        if isinstance(holdout_months, bool) or not isinstance(holdout_months, int) or holdout_months < 1:
+            raise ValueError("holdout_months must be a positive integer")
+        cutoff = pd.Timestamp(day_ids[-1]) - pd.DateOffset(months=holdout_months)
+        cut_h = int(np.searchsorted(day_ids, np.datetime64(cutoff.date(), "D")))
+        test_idx = cut_h
+        if not cut_h:
+            raise ValueError(f"not enough history for a {holdout_months}-month NoteTorch holdout and training")
+    val_idx = int(test_idx * (1.0 - val_frac))
+    cut_v = int(np.searchsorted(day_ids, day_ids[val_idx]))
+    if cut_v < window + episode + 3:
+        raise ValueError("not enough NoteTorch training bars for one episode")
+    holdout_warmup = 0 if holdout_months is not None else window
+    for name, sessions in (
+        ("validation", day_ids[cut_v + window:cut_h]),
+        ("holdout", day_ids[cut_h + holdout_warmup:]),
+    ):
+        if len(np.unique(sessions)) < 2:
+            raise ValueError(f"not enough NoteTorch {name} bars across trading sessions")
+    return cut_v, cut_h
 
 
 @torch.no_grad()
@@ -70,10 +152,16 @@ def evaluate_walk(
     device: str,
     conf_thresh: float = 0.08,
     sticky_every: int = 18,
+    open_prices: torch.Tensor | None = None,
+    day_ids: np.ndarray | None = None,
+    short_borrow_rate: float = 0.0,
+    report_trailing_year: bool = False,
 ) -> dict:
-    """Sticky walk: net only on refresh; equity stays on GPU (no per-bar host sync)."""
+    """Run the recurrent policy once per refresh and mark each intervening bar."""
     model.eval()
     T, N, _ = features.shape
+    if not (1 <= window < T):
+        raise ValueError("the NoteTorch evaluation window must fit before at least one fill")
     cost = fee_rate + slippage
     slot_w = 1.0 / max_slots
     sticky = max(1, int(sticky_every))
@@ -86,97 +174,99 @@ def evaluate_walk(
     n_trades = 0
     active_bars = 0
     t = window - 1
-    target = torch.zeros(N, device=device)
-    step_i = 0
-    while t < T - 2:
+    borrow = (
+        torch.as_tensor(_borrow_fractions(day_ids, short_borrow_rate), device=device, dtype=prices.dtype)
+        if day_ids is not None else None
+    )
+    while t < T - 1:
         curr_p = prices[t]
-        if step_i % sticky == 0:
-            win = features[t - window + 1 : t + 1]
-            mkt = win.permute(1, 0, 2).unsqueeze(0).unsqueeze(0)
-            unreal = torch.where(
-                pos != 0,
-                pos * (curr_p - entry) / (entry + 1e-8),
-                torch.zeros_like(curr_p),
+        end = min(t + sticky, T - 1)
+        steps = end - t
+        win = features[t - window + 1 : t + 1]
+        mkt = win.permute(1, 0, 2).unsqueeze(0).unsqueeze(0)
+        unreal = torch.where(
+            pos != 0,
+            pos * (curr_p - entry) / (entry + 1e-8),
+            torch.zeros_like(curr_p),
+        )
+        port = torch.stack(
+            [pos, unreal * 100.0, torch.clamp(time_in / 30.0, 0, 3), max_pnl * 100.0],
+            dim=-1,
+        ).unsqueeze(0).unsqueeze(0)
+        with torch.amp.autocast("cuda", enabled=device.startswith("cuda")):
+            actions, _, hidden = model.act_live(
+                mkt, port, hidden, max_positions=max_slots,
+                deterministic=True, conf_thresh=conf_thresh,
             )
-            port = (
-                torch.stack(
-                    [pos, unreal * 100.0, torch.clamp(time_in / 30.0, 0, 3), max_pnl * 100.0],
-                    dim=-1,
-                )
-                .unsqueeze(0)
-                .unsqueeze(0)
-            )
-            with torch.amp.autocast(
-                "cuda", enabled=device.startswith("cuda")
-            ):
-                actions, _v, hidden = model.act_live(
-                    mkt,
-                    port,
-                    hidden,
-                    max_positions=max_slots,
-                    deterministic=True,
-                    conf_thresh=conf_thresh,
-                )
-            target = actions.squeeze(0).float() - 1.0
-            if hidden is not None:
-                hidden = hidden.detach()
-            del mkt, port, actions, _v
-        if bool((target != 0).any().item()):
-            active_bars += 1
-        next_p = prices[t + 1]
-        step_ret = (next_p - curr_p) / (curr_p + 1e-8)
+        target = actions.squeeze(0).float() - 1.0
+        active_bars += steps * int((target != 0).any().item())
         turnover = torch.abs(target - pos)
         n_trades += int((turnover > 0).sum().item())
-        pnl = float(((target * step_ret - turnover * cost) * slot_w).sum().item())
-        equity.append(equity[-1] * (1.0 + pnl))
+        next_close = prices[t + 1 : end + 1]
+        prior_close = prices[t:end]
+        next_open = prior_close if open_prices is None else open_prices[t + 1 : end + 1]
+        prior_position = torch.cat((pos.unsqueeze(0), target.expand(steps - 1, N)))
+        pnl = next_open_pnl(
+            prior_position, target.expand(steps, N), prior_close, next_open, next_close,
+            cost=cost, slot_weight=slot_w, borrow=borrow[t + 1 : end + 1] if borrow is not None else 0.0,
+        )
+        equity.extend((equity[-1] * (1.0 + pnl.double()).cumprod(dim=0)).tolist())
         opened = (target != 0) & (target != pos)
         kept = (target != 0) & (target == pos)
-        entry = torch.where(opened, curr_p, entry)
+        entry = torch.where(opened, next_open[0], entry)
         time_in = torch.where(
             opened,
-            torch.ones_like(time_in),
-            torch.where(kept, time_in + 1.0, torch.zeros_like(time_in)),
+            torch.full_like(time_in, steps),
+            torch.where(kept, time_in + steps, torch.zeros_like(time_in)),
         )
-        unreal_n = torch.where(
+        close_marks = torch.where(
             target != 0,
-            target * (next_p - entry) / (entry + 1e-8),
-            torch.zeros_like(next_p),
+            target * (next_close - entry) / (entry + 1e-8),
+            torch.zeros_like(next_close),
         )
+        opened_peak = close_marks[1:].amax(dim=0).clamp(min=0.0) if steps > 1 else torch.zeros_like(max_pnl)
         max_pnl = torch.where(
             opened,
-            torch.zeros_like(max_pnl),
-            torch.where(kept, torch.maximum(max_pnl, unreal_n), torch.zeros_like(max_pnl)),
+            opened_peak,
+            torch.where(kept, torch.maximum(max_pnl, close_marks.amax(dim=0)), torch.zeros_like(max_pnl)),
         )
         pos = target
-        t += 1
-        step_i += 1
-    m = _summarize_equity(equity)
-    bh = prices[-1] / prices[window - 1] - 1.0
+        t = end
+    m = _summarize_equity(equity, None if day_ids is None else day_ids[window:])
+    first_fill = prices[window - 1] if open_prices is None else open_prices[window]
+    bh = prices[-1] / first_fill - 1.0
     m["buy_hold_eq_ret"] = float(bh.mean().item())
     m["n_trades"] = n_trades
     m["active_bar_frac"] = active_bars / max(1, m["n_bars"])
     m["final_equity"] = equity[-1]
     m["conf_thresh"] = conf_thresh
     m["sticky_every"] = sticky
+    if report_trailing_year:
+        from traider.eval.metrics import trailing_year_performance
+
+        m["trailing_year"] = (
+            trailing_year_performance(equity[1:], day_ids[window:], initial_capital=equity[0])
+            if day_ids is not None else None
+        )
     return m
 
 
-def _sharpe_bonus(sharpe: float, *, weight: float = 0.35, target_lo: float = 3.0) -> float:
-    """Pull selection toward Sharpe 3–10; soft-cap past 10 so we don't chase noise."""
+def _sharpe_bonus(
+    sharpe: float, *, weight: float = 0.35, target_lo: float = SHARPE_TARGET[0]
+) -> float:
+    """Reward annualized Sharpe up to the target range."""
     s = float(sharpe)
     if s < 0:
         return weight * s
-    # Linear to 3, then diminishing toward 10
-    core = min(s, target_lo) + 0.45 * max(0.0, min(s, 10.0) - target_lo)
-    # Mild under-target tax so policies with Sharpe≪3 lose
+    core = min(s, target_lo) + 0.45 * max(0.0, min(s, SHARPE_TARGET[1]) - target_lo)
     under = -0.55 * max(0.0, target_lo - max(s, 0.0))
     return weight * (core + under)
 
 
 def _score_edge(m: dict) -> tuple:
     """Stage-1: return + rising Sharpe; soft DD so we don't hand stage2 a blown book."""
-    ret = float(m.get("ret") or -9)
-    sharpe = float(m.get("sharpe") or -9)
+    ret = float(m["ret"])
+    sharpe = float(m["sharpe"])
     act = float(m.get("active_bar_frac") or 0)
     trades = float(m.get("n_trades") or 0)
     dd = abs(float(m.get("max_dd") or 0))
@@ -188,9 +278,9 @@ def _score_edge(m: dict) -> tuple:
 
 
 def _score_safe(m: dict) -> tuple:
-    """Stage-2: DD ≤18% + push Sharpe toward 3–10."""
-    ret = float(m.get("ret") or -9)
-    sharpe = float(m.get("sharpe") or -9)
+    """Stage-2: control drawdown while improving Sharpe."""
+    ret = float(m["ret"])
+    sharpe = float(m["sharpe"])
     act = float(m.get("active_bar_frac") or 0)
     trades = float(m.get("n_trades") or 0)
     dd = abs(float(m.get("max_dd") or 0))
@@ -202,31 +292,32 @@ def _score_safe(m: dict) -> tuple:
     churn_pen = -0.02 * max(0.0, trades / 5000.0)
     flat_pen = -1.0 if act < 0.02 else 0.0
     sticky_pen = -0.35 * max(0.0, act - 0.90) - (0.25 if act >= 0.99 else 0.0)
-    sh = _sharpe_bonus(sharpe, weight=0.45, target_lo=3.0)
+    sh = _sharpe_bonus(sharpe, weight=0.45)
     return (ret + dd_pen + churn_pen + flat_pen + sticky_pen + sh, sharpe, -dd)
 
 
-def _score_holdout(m: dict) -> tuple:
-    """Live pick: ret>0, DD controlled, maximize Sharpe (target 3–10)."""
-    ret = float(m.get("ret") or -9)
-    sharpe = float(m.get("sharpe") or -9)
+def _score_validation(m: dict) -> tuple:
+    """Select an active policy on validation using returns, drawdown and Sharpe."""
+    ret = float(m["ret"])
+    sharpe = float(m["sharpe"])
     act = float(m.get("active_bar_frac") or 0)
     dd = abs(float(m.get("max_dd") or 0))
+    activity_penalty = 1.0 if act < MIN_ACTIVE_BAR_FRAC else 0.0
     if ret <= 0:
-        return (ret - 3.0 * dd + 0.2 * sharpe, sharpe, -dd)
+        return (False, ret - 3.0 * dd + 0.2 * sharpe - activity_penalty, sharpe, -dd)
     dd_pen = (
         -5.0 * max(0.0, dd - 0.12)
         - 8.0 * max(0.0, dd - 0.18)
         - 14.0 * max(0.0, dd - 0.25)
     )
     act_pen = -0.4 * max(0.0, act - 0.88)
-    sh = _sharpe_bonus(sharpe, weight=0.7, target_lo=3.0)
-    # Among similar DD, higher Sharpe wins hard
-    return (ret + dd_pen + act_pen + sh, sharpe, -dd)
-
-
-def _score(m: dict) -> tuple:
-    return _score_edge(m)
+    sh = _sharpe_bonus(sharpe, weight=0.7)
+    eligible = (
+        dd <= MAX_VALIDATION_DRAWDOWN
+        and act >= MIN_ACTIVE_BAR_FRAC
+        and int(m.get("n_trades") or 0) >= MIN_TRADES
+    )
+    return (eligible, ret + dd_pen + act_pen + sh - activity_penalty, sharpe, -dd)
 
 
 @torch.no_grad()
@@ -241,38 +332,36 @@ def evaluate_teacher_rule(
     slippage: float,
     sticky_every: int,
     device: str,
+    open_prices: torch.Tensor | None = None,
+    day_ids: np.ndarray | None = None,
+    short_borrow_rate: float = 0.0,
 ) -> dict:
     """Oracle teacher policy (no net) — sanity check that labels can make money."""
     labels = _momentum_labels(features, mom_idx=mom_idx, max_slots=max_slots)
     T, N = prices.shape
     cost = fee_rate + slippage
     slot_w = 1.0 / max_slots
-    pos = torch.zeros(N, device=device)
-    equity = [1.0]
-    n_trades = 0
-    active_bars = 0
-    target = torch.zeros(N, device=device)
-    t = window - 1
-    step_i = 0
-    while t < T - 2:
-        if step_i % max(1, sticky_every) == 0:
-            target = labels[t].float() - 1.0
-        if (target != 0).any():
-            active_bars += 1
-        curr_p, next_p = prices[t], prices[t + 1]
-        step_ret = (next_p - curr_p) / (curr_p + 1e-8)
-        turnover = torch.abs(target - pos)
-        n_trades += int((turnover > 0).sum().item())
-        pnl = float(((target * step_ret - turnover * cost) * slot_w).sum().item())
-        equity.append(equity[-1] * (1.0 + pnl))
-        pos = target.clone()
-        t += 1
-        step_i += 1
-    m = _summarize_equity(equity)
-    bh = prices[-1] / prices[window - 1] - 1.0
+    sticky = max(1, sticky_every)
+    offsets = torch.arange(T - window, device=device)
+    target = labels[window - 1 + (offsets // sticky) * sticky].float() - 1.0
+    positions = torch.cat((torch.zeros(1, N, device=device), target[:-1]))
+    current_close = prices[window - 1 : -1]
+    next_open = current_close if open_prices is None else open_prices[window:]
+    borrow = (
+        torch.as_tensor(_borrow_fractions(day_ids, short_borrow_rate)[window:], device=device, dtype=prices.dtype)
+        if day_ids is not None else 0.0
+    )
+    pnl = next_open_pnl(
+        positions, target, current_close, next_open, prices[window:],
+        cost=cost, slot_weight=slot_w, borrow=borrow,
+    )
+    equity = [1.0, *((1.0 + pnl.double()).cumprod(dim=0)).tolist()]
+    m = _summarize_equity(equity, None if day_ids is None else day_ids[window:])
+    first_fill = prices[window - 1] if open_prices is None else open_prices[window]
+    bh = prices[-1] / first_fill - 1.0
     m["buy_hold_eq_ret"] = float(bh.mean().item())
-    m["n_trades"] = n_trades
-    m["active_bar_frac"] = active_bars / max(1, m["n_bars"])
+    m["n_trades"] = int((target != positions).sum().item())
+    m["active_bar_frac"] = float((target != 0).any(dim=1).float().mean().item())
     m["kind"] = "teacher_rule"
     return m
 
@@ -294,7 +383,10 @@ def _momentum_labels(
     long_mask.scatter_(1, strong, True)
     labels = torch.where(up & long_mask, torch.full_like(labels, 2), labels)
     labels = torch.where((~up) & (labels == 2), torch.ones_like(labels), labels)
-    return labels
+    strength = torch.where(labels != 1, mom.abs(), -torch.inf)
+    selected = torch.topk(strength, k=k, dim=1).indices
+    in_slots = torch.zeros_like(labels, dtype=torch.bool).scatter_(1, selected, True)
+    return torch.where(in_slots, labels, 1)
 
 
 def bc_pretrain(
@@ -340,8 +432,7 @@ def _run_ppo_stage(
     *,
     model: MultiAssetTradingNet,
     env: VectorizedMoexEnv,
-    feats_tail: torch.Tensor,
-    prices_tail: torch.Tensor,
+    validation: tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray],
     cfg: dict,
     device: str,
     N: int,
@@ -371,6 +462,7 @@ def _run_ppo_stage(
     eval_every = int(cfg.get("eval_every") or 10)
     W = int(cfg["window_size"])
     B = int(cfg["num_envs"])
+    feats_val, prices_val, opens_val, val_days = validation
 
     best_val = None
     best_state = None
@@ -474,6 +566,9 @@ def _run_ppo_stage(
         ret = returns.transpose(0, 1)
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         h0_dev = h0.detach()
+        done_by_step = dones.bool()
+        reset_steps = set((done_by_step[:-1].any(dim=1).nonzero().flatten() + 1).tolist())
+        chunk_edges = sorted({*range(0, Tlen, chunk), *reset_steps, Tlen})
         del rewards, values, dones, advantages, returns
         _cuda_cleanup()
 
@@ -481,8 +576,10 @@ def _run_ppo_stage(
         try:
             for _epoch in range(ppo_epochs):
                 hidden_mb = h0_dev
-                for start in range(0, Tlen, chunk):
-                    end = min(start + chunk, Tlen)
+                for start, end in zip(chunk_edges, chunk_edges[1:]):
+                    if start in reset_steps:
+                        keep = (~done_by_step[start - 1]).to(device).repeat_interleave(N)
+                        hidden_mb = hidden_mb * keep.view(1, B * N, 1)
                     mkt_mb = mkt_seq[:, start:end].to(device, non_blocking=True)
                     port_mb = port_seq[:, start:end].to(device, non_blocking=True)
                     act_mb = act_seq[:, start:end].to(device, non_blocking=True)
@@ -549,18 +646,12 @@ def _run_ppo_stage(
         if upd % eval_every == 0 or upd == updates:
             _cuda_cleanup()
             ths = (0.08, 0.18) if upd < updates else (0.08, 0.12, 0.18, 0.25, 0.32)
-            tail_len = min(
-                int(feats_tail.shape[0]),
-                2000 if upd < updates else min(6000, int(feats_tail.shape[0])),
-            )
-            ft = feats_tail[-tail_len:]
-            pt = prices_tail[-tail_len:]
             for th in ths:
                 try:
                     vm = evaluate_walk(
                         model,
-                        ft,
-                        pt,
+                        feats_val,
+                        prices_val,
                         window=W,
                         fee_rate=fee_rate,
                         slippage=slippage,
@@ -568,6 +659,9 @@ def _run_ppo_stage(
                         device=device,
                         conf_thresh=th,
                         sticky_every=sticky,
+                        open_prices=opens_val,
+                        day_ids=val_days,
+                        short_borrow_rate=float(cfg["short_borrow_rate"]),
                     )
                 except Exception as exc:
                     if not _is_oom(exc):
@@ -689,44 +783,51 @@ def train(cfg: dict) -> dict:
     np.random.seed(int(cfg["seed"]))
 
     data_dir = Path(cfg.get("data_dir") or (WORK / "data"))
-    tickers = [str(t).upper() for t in cfg["tickers"]]
-    X, P, times, ok = build_panel(data_dir, tickers)
+    tickers = [str(t).strip().upper() for t in cfg["tickers"]]
+    if len(tickers) < 2 or not all(tickers) or len(tickers) != len(set(tickers)):
+        raise ValueError("NoteTorch requires at least two unique tickers")
+    X, P, O, times, ok = build_execution_panel(data_dir, tickers)
     print(f"panel T={len(times)} N={len(ok)} F={X.shape[-1]} device={device} {ok}", flush=True)
 
-    holdout_frac = float(cfg["holdout_frac"])
-    val_frac = float(cfg.get("val_frac") or 0.1)
-    n = len(times)
-    cut_h = int(n * (1.0 - holdout_frac))
-    cut_v = int(cut_h * (1.0 - val_frac))
+    holdout_months = cfg.get("holdout_months")
+    holdout_frac = float(cfg.get("holdout_frac", 0.20)) if holdout_months is None else 0.20
+    val_frac = float(cfg.get("val_frac", 0.1))
     W = int(cfg["window_size"])
-    min_need = W + int(cfg["ep_len"]) + 50
-    cut_v = max(cut_v, min_need)
-    cut_h = max(cut_h, cut_v + min_need)
-
-    X_tr, P_tr = X[:cut_v], P[:cut_v]
-    X_va, P_va = X[cut_v:cut_h], P[cut_v:cut_h]
-    X_te, P_te = X[cut_h:], P[cut_h:]
-    train_bars, val_bars, holdout_bars = len(X_tr), len(X_va), len(X_te)
+    day_ids = _session_ids(times)
+    cut_v, cut_h = _split_indices(
+        day_ids, holdout_frac=holdout_frac, holdout_months=holdout_months,
+        val_frac=val_frac, window=W, episode=int(cfg["ep_len"]),
+    )
+    train_bars, val_bars, holdout_bars = cut_v, cut_h - cut_v, len(times) - cut_h
     print(
         f"train={train_bars} val={val_bars} holdout={holdout_bars} "
         f"val_cut={times[cut_v]} ho_cut={times[cut_h]}",
         flush=True,
     )
 
-    # Only train panel stays on GPU; val/holdout live on CPU until final eval
-    feats_tr = torch.as_tensor(X_tr, dtype=torch.float32, device=device)
-    prices_tr = torch.as_tensor(P_tr, dtype=torch.float32, device=device)
-    feats_va = torch.as_tensor(X_va, dtype=torch.float32, device="cpu")
-    prices_va = torch.as_tensor(P_va, dtype=torch.float32, device="cpu")
-    feats_te = torch.as_tensor(X_te, dtype=torch.float32, device="cpu")
-    prices_te = torch.as_tensor(P_te, dtype=torch.float32, device="cpu")
-    del X, P, X_tr, P_tr, X_va, P_va, X_te, P_te
-    _cuda_cleanup()
+    def panel(start: int, end: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray]:
+        return (
+            torch.as_tensor(X[start:end], dtype=torch.float32, device=device),
+            torch.as_tensor(P[start:end], dtype=torch.float32, device=device),
+            torch.as_tensor(O[start:end], dtype=torch.float32, device=device),
+            day_ids[start:end],
+        )
+
+    feats_tr, prices_tr, opens_tr, train_days = panel(0, cut_v)
+    validation = panel(cut_v, cut_h)
+    feats_va, prices_va, opens_va, val_days = validation
 
     N = feats_tr.shape[1]
     Fdim = feats_tr.shape[2]
     fee_rate = float(cfg["fee_rate"])
     slippage = float(cfg["slippage"])
+    short_borrow_rate = float(cfg.get("short_borrow_rate", 0.10))
+    for name, rate in (
+        ("fee_rate", fee_rate), ("slippage", slippage), ("short_borrow_rate", short_borrow_rate)
+    ):
+        if not (0 <= rate <= 1):
+            raise ValueError(f"{name} must be between 0 and 1")
+    cfg["short_borrow_rate"] = short_borrow_rate
     # Variable universe: slots scale with N but stay concentrated
     max_slots = max(1, min(int(cfg.get("max_slots") or 3), N))
     print(f"universe N={N} max_slots={max_slots}", flush=True)
@@ -737,12 +838,10 @@ def train(cfg: dict) -> dict:
 
     sticky = int(cfg.get("sticky_every") or 54)
     mom_idx = int(cfg.get("mom_feat_idx") or 7)
-    print("[0/4] teacher rule baselines (val/holdout)", flush=True)
-    fv = feats_va.to(device, non_blocking=True)
-    pv = prices_va.to(device, non_blocking=True)
+    print("[0/4] teacher rule baseline (validation)", flush=True)
     teacher_val = evaluate_teacher_rule(
-        fv,
-        pv,
+        feats_va,
+        prices_va,
         mom_idx=mom_idx,
         max_slots=max_slots,
         window=W,
@@ -750,32 +849,13 @@ def train(cfg: dict) -> dict:
         slippage=slippage,
         sticky_every=sticky,
         device=device,
+        open_prices=opens_va,
+        day_ids=val_days,
+        short_borrow_rate=short_borrow_rate,
     )
-    del fv, pv
-    _cuda_cleanup()
-    ft_ = feats_te.to(device, non_blocking=True)
-    pt_ = prices_te.to(device, non_blocking=True)
-    teacher_ho = evaluate_teacher_rule(
-        ft_,
-        pt_,
-        mom_idx=mom_idx,
-        max_slots=max_slots,
-        window=W,
-        fee_rate=fee_rate,
-        slippage=slippage,
-        sticky_every=sticky,
-        device=device,
-    )
-    del ft_, pt_
-    _cuda_cleanup()
     print(
         f"  teacher val ret={teacher_val['ret']:.4f} sharpe={teacher_val['sharpe']:.2f} "
         f"tr={teacher_val['n_trades']}",
-        flush=True,
-    )
-    print(
-        f"  teacher holdout ret={teacher_ho['ret']:.4f} sharpe={teacher_ho['sharpe']:.2f} "
-        f"tr={teacher_ho['n_trades']} bh={teacher_ho['buy_hold_eq_ret']:.4f}",
         flush=True,
     )
 
@@ -794,17 +874,15 @@ def train(cfg: dict) -> dict:
     _cuda_cleanup()
 
     best_sticky = int(sticky)
-    tail_a = int(feats_tr.shape[0] * 0.85)
-    feats_tail = feats_tr[tail_a:]
-    prices_tail = prices_tr[tail_a:]
     best_val = None
     best_conf = 0.05
+    selected_checkpoint = "behavior_cloning"
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     for th in (0.02, 0.05, 0.08, 0.12, 0.2):
         vm = evaluate_walk(
             model,
-            feats_tail,
-            prices_tail,
+            feats_va,
+            prices_va,
             window=W,
             fee_rate=fee_rate,
             slippage=slippage,
@@ -812,9 +890,12 @@ def train(cfg: dict) -> dict:
             device=device,
             conf_thresh=th,
             sticky_every=best_sticky,
+            open_prices=opens_va,
+            day_ids=val_days,
+            short_borrow_rate=short_borrow_rate,
         )
         print(
-            f"  BC-tail th={th} ret={vm['ret']:.4f} sharpe={vm['sharpe']:.2f} "
+            f"  BC-val th={th} ret={vm['ret']:.4f} sharpe={vm['sharpe']:.2f} "
             f"dd={vm['max_dd']:.3f} tr={vm['n_trades']}",
             flush=True,
         )
@@ -846,13 +927,16 @@ def train(cfg: dict) -> dict:
         hold_bonus_coef=float(stage1.get("hold_bonus_coef", 0.22)),
         loss_cut_atr=float(stage1.get("loss_cut_atr", 0.018)),
         vol_penalty_coef=float(stage1.get("vol_penalty_coef", 0.8)),
+        open_prices=opens_tr,
+        borrow_fractions=torch.as_tensor(
+            _borrow_fractions(train_days, short_borrow_rate), dtype=torch.float32, device=device
+        ),
     )
     u1 = int(stage1.get("total_updates", cfg.get("total_updates") or 40))
     s1_val, s1_conf, _, hist1 = _run_ppo_stage(
         model=model,
         env=env,
-        feats_tail=feats_tail,
-        prices_tail=prices_tail,
+        validation=validation,
         cfg=cfg,
         device=device,
         N=N,
@@ -869,8 +953,11 @@ def train(cfg: dict) -> dict:
         init_state=best_state,
         fee_warm_frac=float(stage1.get("fee_warmup_frac", 0.35)),
     )
-    if s1_val is not None:
+    if s1_val is not None and _score_edge(s1_val) >= _score_edge(best_val):
         best_val, best_conf = s1_val, s1_conf
+        selected_checkpoint = "ppo_stage1"
+    else:
+        model.load_state_dict(best_state)
     stage1_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     torch.save(
         {
@@ -904,8 +991,7 @@ def train(cfg: dict) -> dict:
     s2_val, s2_conf, _, hist2 = _run_ppo_stage(
         model=model,
         env=env,
-        feats_tail=feats_tail,
-        prices_tail=prices_tail,
+        validation=validation,
         cfg=cfg,
         device=device,
         N=N,
@@ -941,20 +1027,18 @@ def train(cfg: dict) -> dict:
             print("  ! stage2 loss unstable — keeping stage1 weights", flush=True)
         if take_s2:
             best_val, best_conf = s2_val, s2_conf
+            selected_checkpoint = "ppo_stage2"
         else:
             print("  ! stage2 did not beat stage1 on safe-score — keeping stage1 weights", flush=True)
             model.load_state_dict(stage1_state)
-            best_val, best_conf = s1_ref, s1_conf if s1_val is not None else best_conf
+            best_val = s1_ref
+    else:
+        model.load_state_dict(stage1_state)
 
-    hist = hist1 + hist2
-    print("[4/4] holdout with best checkpoint (DD-first conf×sticky sweep)", flush=True)
-    # Free env/train tensors before full holdout sweep
-    del env, feats_tr, prices_tr, feats_tail, prices_tail
+    print("[4/4] select execution settings on validation, then evaluate fixed holdout", flush=True)
+    del env, feats_tr, prices_tr, opens_tr
     _cuda_cleanup()
-    feats_ho = feats_te.to(device, non_blocking=True)
-    prices_ho = prices_te.to(device, non_blocking=True)
-    # Higher conf often lifts Sharpe by sitting out noisy bars
-    conf_grid = (0.08, 0.12, 0.18, 0.25, 0.32, 0.40)
+    conf_grid = sorted({best_conf, 0.08, 0.12, 0.18, 0.25, 0.32, 0.40})
     sticky_grid = sorted(
         {
             int(best_sticky),
@@ -971,8 +1055,8 @@ def train(cfg: dict) -> dict:
         for th in conf_grid:
             vm = evaluate_walk(
                 model,
-                feats_ho,
-                prices_ho,
+                feats_va,
+                prices_va,
                 window=W,
                 fee_rate=fee_rate,
                 slippage=slippage,
@@ -980,21 +1064,41 @@ def train(cfg: dict) -> dict:
                 device=device,
                 conf_thresh=th,
                 sticky_every=st,
+                open_prices=opens_va,
+                day_ids=val_days,
+                short_borrow_rate=short_borrow_rate,
             )
             alts.append(vm)
             print(
-                f"  HO th={th} st={st} ret={vm['ret']:.4f} "
+                f"  VAL th={th} st={st} ret={vm['ret']:.4f} "
                 f"sharpe={vm['sharpe']:.2f} dd={vm['max_dd']:.3f} "
                 f"act={vm['active_bar_frac']:.2f} tr={vm['n_trades']}",
                 flush=True,
             )
         _cuda_cleanup()
-    holdout = max(alts, key=_score_holdout)
-    best_ho_alt = holdout
-    best_conf = float(holdout.get("conf_thresh") or best_conf)
-    best_sticky = int(holdout.get("sticky_every") or best_sticky)
+    best_val = max(alts, key=_score_validation)
+    best_conf = float(best_val["conf_thresh"])
+    best_sticky = int(best_val["sticky_every"])
+    del validation, feats_va, prices_va, opens_va
+    _cuda_cleanup()
+    # A calendar holdout can use preceding observations for its first decision.
+    # Its equity is still initialized to cash and its first fill is at cut_h.
+    holdout_start = cut_h - W if holdout_months is not None else cut_h
+    feats_ho, prices_ho, opens_ho, holdout_days = panel(holdout_start, len(times))
+    holdout = evaluate_walk(
+        model, feats_ho, prices_ho, window=W, fee_rate=fee_rate, slippage=slippage,
+        max_slots=max_slots, device=device, conf_thresh=best_conf, sticky_every=best_sticky,
+        open_prices=opens_ho, day_ids=holdout_days,
+        short_borrow_rate=short_borrow_rate, report_trailing_year=True,
+    )
+    teacher_ho = evaluate_teacher_rule(
+        feats_ho, prices_ho, mom_idx=mom_idx, max_slots=max_slots, window=W,
+        fee_rate=fee_rate, slippage=slippage, sticky_every=sticky, device=device,
+        open_prices=opens_ho, day_ids=holdout_days,
+        short_borrow_rate=short_borrow_rate,
+    )
     print(
-        f"  pick conf={best_conf} sticky={best_sticky} "
+        f"  holdout conf={best_conf} sticky={best_sticky} "
         f"ret={holdout['ret']:.4f} dd={holdout['max_dd']:.3f} "
         f"sharpe={holdout['sharpe']:.2f}",
         flush=True,
@@ -1015,13 +1119,32 @@ def train(cfg: dict) -> dict:
     elif float(holdout.get("ret") or 0) > 0 and abs(float(holdout.get("max_dd") or 0)) <= 0.22:
         diagnosis.append("ok_edge_soft_dd")
     sh = float(holdout.get("sharpe") or 0)
-    if sh >= 3.0:
-        diagnosis.append("ok_high_sharpe")
+    target_reached = sh >= SHARPE_TARGET[0]
+    if target_reached:
+        diagnosis.append("sharpe_at_least_5")
     elif sh >= 1.5:
         diagnosis.append("ok_mid_sharpe")
     elif float(holdout.get("ret") or 0) > 0 and sh < 1.0:
         diagnosis.append("low_sharpe")
 
+    protocol = {
+        "checkpoint_selection": "chronological_validation",
+        "policy_settings_selection": "chronological_validation",
+        "policy_holdout_evaluations": 1,
+        "execution": "next_open",
+        "sharpe_frequency": "daily",
+        "sharpe_periods_per_year": 252,
+        "sharpe_risk_free_rate": 0.0,
+        "sharpe_target": list(SHARPE_TARGET),
+        "short_borrow_rate": short_borrow_rate,
+        "eligibility": {
+            "return_min_exclusive": 0.0,
+            "max_drawdown_abs": MAX_VALIDATION_DRAWDOWN,
+            "min_active_bar_frac": MIN_ACTIVE_BAR_FRAC,
+            "min_trades": MIN_TRADES,
+        },
+    }
+    acceptable = bool(_score_validation(best_val)[0] and _score_validation(holdout)[0])
     ckpt = art / "note_rppo.pt"
     torch.save(
         {
@@ -1032,9 +1155,11 @@ def train(cfg: dict) -> dict:
             "best_val": best_val,
             "best_conf": best_conf,
             "best_sticky": best_sticky,
+            "selected_checkpoint": selected_checkpoint,
             "max_slots": max_slots,
             "holdout": holdout,
             "diagnosis": diagnosis,
+            "evaluation_protocol": protocol,
             "stack": "note BC→PPO edge→safe",
         },
         ckpt,
@@ -1048,6 +1173,7 @@ def train(cfg: dict) -> dict:
             "cfg": cfg,
             "best_conf": best_conf,
             "best_sticky": best_sticky,
+            "selected_checkpoint": selected_checkpoint,
             "max_slots": max_slots,
         },
         art / "best.pt",
@@ -1062,17 +1188,22 @@ def train(cfg: dict) -> dict:
         "holdout_bars": int(holdout_bars),
         "val_cut": str(times[cut_v]),
         "holdout_cut": str(times[cut_h]),
+        "holdout_months": holdout_months,
         "updates_stage1": u1,
         "updates_stage2": u2,
         "best_val": best_val,
         "best_conf": best_conf,
         "best_sticky": best_sticky,
+        "selected_checkpoint": selected_checkpoint,
         "teacher_val": teacher_val,
         "teacher_holdout": teacher_ho,
         "holdout": holdout,
-        "holdout_best_alt_conf": best_ho_alt,
+        "acceptable": acceptable,
+        "sharpe_target_reached": target_reached,
+        "evaluation_protocol": protocol,
+        "validation_candidates": len(alts),
         "diagnosis": diagnosis,
-        "history_tail": hist[-8:],
+        "history_tail": (hist1 + hist2)[-8:],
         "ckpt": str(ckpt.name),
         "fee_rate": fee_rate,
         "slippage": slippage,
@@ -1083,9 +1214,8 @@ def train(cfg: dict) -> dict:
 
 def main() -> int:
     import argparse
-    import os
 
-    ap = argparse.ArgumentParser(description="Note-arch BC→RPPO · 5 tickers (best study)")
+    ap = argparse.ArgumentParser(description="Train and evaluate a NoteTorch policy")
     ap.add_argument("--config", default=None, help="override config.json path")
     args = ap.parse_args()
     cfg_path = Path(args.config) if args.config else (WORK / "config.json")
@@ -1109,25 +1239,29 @@ def main() -> int:
     (out_dir / "result.json").write_text(
         json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    (WORK / "result.json").write_text(
-        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
     h = result["holdout"]
     bv = result.get("best_val") or {}
-    alt = result.get("holdout_best_alt_conf") or {}
-    acceptable = float(h.get("ret") or 0) > 0 and abs(float(h.get("max_dd") or 0)) < 0.35
+    acceptable = result["acceptable"]
     u1 = result.get("updates_stage1")
     u2 = result.get("updates_stage2")
     diag = ", ".join(result.get("diagnosis") or []) or "—"
+    last_year = h.get("trailing_year")
+    annual_row = (
+        f"{last_year['ret']:.2%}, просадка {last_year['max_dd']:.2%}, "
+        f"{last_year['start']} — {last_year['end']}"
+        if last_year is not None else "Недостаточно данных"
+    )
     report = f"""# Note torch · two-stage (edge → safe)
 
 Бумага: **{", ".join(result["tickers"])}** (N={result.get("n_tickers")}, slots={result.get("max_slots")})
-fee **{result["fee_rate"]}** + slip **{result["slippage"]}**
+Комиссия **{result["fee_rate"]}** и проскальзывание **{result["slippage"]}** на сделку.
+Годовая ставка займа для шортов **{result["evaluation_protocol"]["short_borrow_rate"]:.1%}**.
+Исполнение на открытии следующего бара. Sharpe рассчитан по дневным доходностям с годовым множителем √252 и безрисковой ставкой 0.
 device `{result["device"]}` · stage1={u1} stage2={u2} · conf={result["best_conf"]} · sticky={result.get("best_sticky")}
 bars train/val/ho: {result["train_bars"]} / {result["val_bars"]} / {result["holdout_bars"]}
 diagnosis: {diag}
 
-## Val / tail
+## Валидация
 
 | Метрика | Значение |
 |---------|----------|
@@ -1135,6 +1269,7 @@ diagnosis: {diag}
 | Sharpe | {float(bv.get("sharpe") or 0):.2f} |
 | Max DD | {float(bv.get("max_dd") or 0):.2%} |
 | Trades | {bv.get("n_trades")} |
+| Торговые дни | {bv.get("n_days")} |
 
 ## Holdout
 
@@ -1144,16 +1279,17 @@ diagnosis: {diag}
 | Sharpe | **{float(h.get("sharpe") or 0):.2f}** |
 | Max DD | **{float(h.get("max_dd") or 0):.2%}** |
 | Сделок | {h.get("n_trades")} |
+| Торговые дни | {h.get("n_days")} |
 | Active | {float(h.get("active_bar_frac") or 0):.2%} |
 | Eq Buy&Hold | {float(h.get("buy_hold_eq_ret") or 0):.2%} |
 | Приемлемо | **{"да" if acceptable else "нет"}** |
+| Целевой Sharpe от {SHARPE_TARGET[0]:g} | **{"достигнут" if result["sharpe_target_reached"] else "ниже цели"}** |
+| Последний полный год holdout | {annual_row} |
 
-Alt conf={alt.get("conf_thresh")}: ret={float(alt.get("ret") or 0):.2%} dd={float(alt.get("max_dd") or 0):.2%}
+Порог уверенности и частота пересмотра выбраны среди {result["validation_candidates"]} вариантов на валидации. Политика оценена на holdout один раз.
 """
-    (WORK / "REPORT.md").write_text(report, encoding="utf-8")
     (out_dir / "REPORT.md").write_text(report, encoding="utf-8")
-    print(json.dumps({"ok": True, "acceptable": acceptable, **result}, indent=2, ensure_ascii=False))
-    # Always 0 after a finished train so Lab job = completed; gate is in result["acceptable"]
+    print(json.dumps({"ok": True, **result}, indent=2, ensure_ascii=False))
     return 0
 
 

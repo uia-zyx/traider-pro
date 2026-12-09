@@ -7,147 +7,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
-from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
-from traider.eval.metrics import summarize_equity_path
+from traider.logutil import rl_simulations_dir
 from traider.rl.algorithms import algo_class
-from traider.rl.env import ACTION_TO_EXPOSURE, FLAT_ACTION, SingleStockTradingEnv
+from traider.rl.evaluation import buy_and_hold_metrics, evaluate_pack, make_eval_venv
+from traider.rl.execution import execution_options
 from traider.rl.features import prepare_rl_packs
 
 logger = logging.getLogger(__name__)
 
 _SPLIT_KEYS = {"val": "val", "validation": "val", "test": "test", "holdout": "test"}
 
+
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def buy_and_hold_metrics(
-    close: np.ndarray,
-    times: list[int],
-    *,
-    leverage: float = 1.0,
-    initial_cash: float = 1_000_000.0,
-) -> dict[str, Any]:
-    """Simple leveraged long path (no fees) as a baseline."""
-    c = np.asarray(close, dtype=np.float64)
-    if len(c) < 2:
-        return {"ret": 0.0, "ann_ret": 0.0, "max_dd": 0.0, "sharpe": 0.0}
-    rets = np.diff(c) / np.clip(c[:-1], 1e-12, None)
-    eq = [initial_cash]
-    for r in rets:
-        eq.append(eq[-1] * (1.0 + float(leverage) * float(r)))
-    return summarize_equity_path(eq, times=times[: len(eq)], initial_capital=initial_cash)
-
-
-def _eval_venv(
-    packed: dict[str, Any],
-    *,
-    leverage: float,
-    cost_penalty: float,
-    initial_cash: float,
-    vec_path: Path | None,
-) -> VecNormalize:
-    """Single deterministic walk-forward env wrapped with the training VecNormalize."""
-
-    def make_env():
-        return SingleStockTradingEnv(
-            packed["features"],
-            packed["open"],
-            packed["close"],
-            packed["volume"],
-            leverage=leverage,
-            cost_penalty=cost_penalty,
-            initial_cash=initial_cash,
-            episode_length=None,
-            randomize_start=False,
-            seed=0,
-        )
-
-    venv = DummyVecEnv([make_env])
-    if vec_path is not None and vec_path.exists():
-        venv = VecNormalize.load(str(vec_path), venv)
-    else:
-        venv = VecNormalize(venv, norm_obs=False, norm_reward=False)
-    venv.training = False
-    venv.norm_reward = False
-    return venv
-
-
-def evaluate_pack(
-    *,
-    model,
-    algo: str,
-    venv: VecNormalize,
-    packed: dict[str, Any],
-    initial_cash: float = 1_000_000.0,
-    split_name: str = "test",
-) -> dict[str, Any]:
-    """Walk a fixed pack from bar 0 with a loaded policy (deterministic actions)."""
-    base_env: SingleStockTradingEnv = venv.venv.envs[0]
-    raw_obs, _info = base_env.reset(options={"start": 0})
-    obs = venv.normalize_obs(np.expand_dims(raw_obs, axis=0))
-
-    idx = packed["index"]
-    equity = [initial_cash]
-    times = [int(pd.Timestamp(idx[0]).timestamp())]
-    action_changes = 0
-    n_orders = 0
-    prev_action = FLAT_ACTION
-    weights: list[float] = []
-    is_recurrent = algo.lower() == "rppo"
-    lstm_states = None
-    episode_starts = np.ones((1,), dtype=bool)
-
-    done = False
-    while not done:
-        if is_recurrent:
-            action, lstm_states = model.predict(
-                obs,
-                state=lstm_states,
-                episode_start=episode_starts,
-                deterministic=True,
-            )
-            episode_starts[:] = False
-        else:
-            action, _state = model.predict(obs, deterministic=True)
-
-        act_i = int(np.clip(int(np.asarray(action).reshape(-1)[0]), 0, len(ACTION_TO_EXPOSURE) - 1))
-        if act_i != prev_action:
-            action_changes += 1
-        prev_action = act_i
-
-        raw_obs, _reward, terminated, truncated, info = base_env.step(act_i)
-        done = bool(terminated or truncated)
-        obs = venv.normalize_obs(np.expand_dims(raw_obs, axis=0))
-        equity.append(float(info["equity"]))
-        n_orders += int(info.get("n_orders") or 0)
-        weights.append(float(info.get("weight") or 0.0))
-        t_i = min(int(info["t"]), len(idx) - 1)
-        times.append(int(pd.Timestamp(idx[t_i]).timestamp()))
-
-    metrics = summarize_equity_path(equity, times=times, initial_capital=initial_cash)
-    # Baseline over exactly the bars the policy was marked on.
-    bh = buy_and_hold_metrics(
-        packed["close"][: len(equity)], times, leverage=1.0, initial_cash=initial_cash
-    )
-    w = np.asarray(weights, dtype=np.float64)
-    return {
-        "ok": True,
-        "split": split_name,
-        "n_trades": action_changes,
-        "n_orders": n_orders,
-        "mean_weight": float(w.mean()) if w.size else 0.0,
-        "mean_abs_weight": float(np.abs(w).mean()) if w.size else 0.0,
-        "bars": len(equity) - 1,
-        "buy_hold_ret": bh.get("ret"),
-        "buy_hold_ann_ret": bh.get("ann_ret"),
-        "equity": equity,
-        "times": times,
-        **metrics,
-    }
 
 
 def _first_set(*values: Any, default: Any) -> Any:
@@ -171,6 +45,7 @@ def backtest_policy(
     split: str = "test",
     use_alpha: bool | None = None,
     packs: dict[str, Any] | None = None,
+    execution: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a saved policy on ``val`` or ``test``; unset args come from its meta.
 
@@ -186,6 +61,7 @@ def backtest_policy(
     leverage = float(_first_set(leverage, meta.get("leverage"), default=1.0))
     cost_penalty = float(_first_set(cost_penalty, meta.get("cost_penalty"), default=0.0))
     algo = str(meta.get("algo") or "dqn")
+    costs = execution_options(execution if execution is not None else meta.get("execution"))
 
     if packs is None:
         packs = prepare_rl_packs(
@@ -198,6 +74,11 @@ def backtest_policy(
             holdout_months=int(_first_set(holdout_months, meta.get("holdout_months"), default=6)),
             val_months=int(_first_set(val_months, meta.get("val_months"), default=3)),
             use_alpha=bool(_first_set(use_alpha, meta.get("use_alpha"), default=True)),
+            data_as_of=(
+                meta.get("data_as_of")
+                if interval_minutes in (None, meta.get("interval_minutes"))
+                else None
+            ),
         )
     key = _SPLIT_KEYS.get(split.lower())
     if key is None:
@@ -210,30 +91,34 @@ def backtest_policy(
         meta.get("vecnormalize_path")
         or str(policy_path.with_suffix("")) + ".vecnormalize.pkl"
     )
-    venv = _eval_venv(
+    venv = make_eval_venv(
         packed,
         leverage=leverage,
         cost_penalty=cost_penalty,
         initial_cash=initial_cash,
         vec_path=vec_path,
+        execution=costs,
     )
-    model = algo_class(algo).load(str(policy_path), env=venv)
-
-    ev = evaluate_pack(
-        model=model,
-        algo=algo,
-        venv=venv,
-        packed=packed,
-        initial_cash=initial_cash,
-        split_name=key,
-    )
+    try:
+        model = algo_class(algo).load(str(policy_path), env=venv)
+        ev = evaluate_pack(
+            model=model,
+            algo=algo,
+            venv=venv,
+            packed=packed,
+            initial_cash=initial_cash,
+            split_name=key,
+            execution=costs,
+        )
+    finally:
+        venv.close()
 
     run_id = meta.get("run_id") or policy_path.stem
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     out = (
         Path(out_dir)
         if out_dir
-        else Path("logs/simulations") / f"sim_rl_{run_id}_{stamp}"
+        else rl_simulations_dir() / f"sim_rl_{run_id}_{stamp}"
     )
     out.mkdir(parents=True, exist_ok=True)
     pd.DataFrame({"time": ev["times"], "equity": ev["equity"]}).to_parquet(
@@ -248,6 +133,9 @@ def backtest_policy(
         "algo": algo,
         "agent": meta.get("agent"),
         "policy": str(policy_path),
+        "data_as_of": packs.get("data_as_of"),
+        "window_start": ev["times"][0],
+        "window_end": ev["times"][-1],
         "out_dir": str(out),
         "evaluated_at": _utc(),
         **{k: v for k, v in ev.items() if k not in {"equity", "times"}},
@@ -264,8 +152,19 @@ def backtest_policy(
             "n_trades": summary.get("n_trades"),
             "n_orders": summary.get("n_orders"),
             "buy_hold_ret": summary.get("buy_hold_ret"),
+            "benchmark_ret": summary["benchmark_ret"],
+            "benchmark_sharpe": summary["benchmark_sharpe"],
+            "bankrupt": summary["bankrupt"],
+            "trailing_year": summary["trailing_year"],
+            "fees_paid": summary["fees_paid"],
+            "overnight_paid": summary["overnight_paid"],
+            "turnover": summary["turnover"],
+            "execution": costs,
             "sim_dir": str(out),
         }
+        if key == "val":
+            meta[key]["stability_sharpe"] = summary["stability_sharpe"]
+            meta[key]["windows"] = summary["windows"]
         if key == "test":
             meta["holdout"] = meta[key]  # key read by the web UI
         meta_path.write_text(

@@ -148,7 +148,6 @@ export function canLeaveStep(
 }
 
 export function clampStep(n: number): WizardStep {
-  if (n <= 1) return 1
-  if (n >= 4) return 4
-  return n as WizardStep
+  if (!Number.isFinite(n)) return 1
+  return Math.min(4, Math.max(1, Math.trunc(n))) as WizardStep
 }

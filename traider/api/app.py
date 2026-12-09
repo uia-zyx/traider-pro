@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from traider.api.routers import admin, data, health, jobs, lab, live, llm, meta, models, pipeline, prefs, simulations
+from traider.api.routers import admin, data, health, jobs, lab, live, llm, markets, meta, models, pipeline, prefs, simulations
 
 
 def create_app() -> FastAPI:
@@ -18,6 +18,7 @@ def create_app() -> FastAPI:
     api = FastAPI(redirect_slashes=False)
     api.include_router(health.router)
     api.include_router(meta.router)
+    api.include_router(markets.router)
     api.include_router(admin.router)
     api.include_router(jobs.router)
     api.include_router(data.router)

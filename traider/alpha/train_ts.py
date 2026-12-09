@@ -9,8 +9,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from traider.alpha.cv import purged_kfold_time_indices
+from traider.alpha.cv import forward_label_folds, holdout_label_split, validation_metadata
 from traider.alpha.panel_v4 import build_or_load_ticker_features
+from traider.alpha.train_rank import _fit_regressor, _predict
+from traider.data.holdout import holdout_cut_ts
 from traider.features.v4 import FEATURE_COLS
 from traider.logutil import get_logger, set_run_context
 
@@ -36,53 +38,6 @@ def _ts_ic(y: np.ndarray, p: np.ndarray) -> float:
     return float(s) if np.isfinite(s) else 0.0
 
 
-def _fit_regressor(X, y, X_va, y_va, *, min_leaf: int = 80):
-    try:
-        import lightgbm as lgb
-
-        dtr = lgb.Dataset(X, label=y)
-        dva = lgb.Dataset(X_va, label=y_va, reference=dtr)
-        params = {
-            "objective": "regression",
-            "metric": "l2",
-            "learning_rate": 0.05,
-            "num_leaves": 48,
-            "min_data_in_leaf": int(min_leaf),
-            "feature_fraction": 0.85,
-            "bagging_fraction": 0.8,
-            "bagging_freq": 1,
-            "lambda_l2": 1.0,
-            "verbosity": -1,
-            "seed": 42,
-            "num_threads": 8,
-        }
-        model = lgb.train(
-            params,
-            dtr,
-            num_boost_round=500,
-            valid_sets=[dva],
-            callbacks=[lgb.early_stopping(50), lgb.log_evaluation(0)],
-        )
-        return model, "lightgbm"
-    except Exception as e:
-        log.warning("lgbm fallback: %s", e)
-        from sklearn.ensemble import HistGradientBoostingRegressor
-
-        model = HistGradientBoostingRegressor(
-            max_depth=6,
-            learning_rate=0.06,
-            max_iter=300,
-            min_samples_leaf=max(20, min_leaf // 2),
-            random_state=42,
-        )
-        model.fit(X, y)
-        return model, "sklearn_reg"
-
-
-def _predict(model, backend: str, X: np.ndarray) -> np.ndarray:
-    return np.asarray(model.predict(X), dtype=np.float64)
-
-
 def _build_ticker_frame(
     ticker: str,
     data_dir: Path,
@@ -101,15 +56,15 @@ def _build_ticker_frame(
         raise RuntimeError(f"{ticker}: too few bars ({len(df)})")
     part = df.copy()
     close = part["close"].astype(float)
-    fwd = close.shift(-horizon) / close - 1.0
-    # Own-history residual: subtract rolling mean of fwd (causal via shift).
-    roll = fwd.shift(1).rolling(max(horizon * 5, 200), min_periods=max(horizon, 50)).mean()
+    next_open = part["open"].astype(float).shift(-1)
+    fwd = (close.shift(-horizon) / next_open - 1.0).replace([np.inf, -np.inf], np.nan)
+    # A prior forward return is available only after its full horizon elapsed.
+    roll = fwd.shift(horizon).rolling(max(horizon * 5, 200), min_periods=max(horizon, 50)).mean()
     y = fwd - roll
     if "atr_n" in part.columns:
         y = y / part["atr_n"].astype(float).clip(lower=1e-4)
     part["y"] = y
-    usable = len(part) - horizon
-    part = part.iloc[:usable].dropna(subset=["y"])
+    part["label_end"] = part.index.to_series().shift(-horizon)
     feat_cols = [c for c in FEATURE_COLS if c in part.columns]
     if len(feat_cols) < 8:
         raise RuntimeError(f"{ticker}: missing features")
@@ -134,53 +89,51 @@ def train_alpha_ts_one(
     out_dir.mkdir(parents=True, exist_ok=True)
     name = run_name or f"alpha_ts_{ticker.lower()}"
 
+    if horizon < 1:
+        raise ValueError("time-series horizon must be positive")
     frame, feat_cols = _build_ticker_frame(
         ticker, data_dir, lookback_days=lookback_days, horizon=horizon
     )
     X = frame[feat_cols].to_numpy(np.float32)
     y = frame["y"].to_numpy(np.float64)
-    times = frame.index.to_numpy()
-
-    from traider.data.holdout import holdout_cut_ts
-
-    cut = holdout_cut_ts(pd.DatetimeIndex(frame.index), holdout_months)
-    hold = (
-        np.asarray(frame.index >= cut, dtype=bool)
-        if cut is not None
-        else np.zeros(len(frame), dtype=bool)
-    )
-    train_idx = np.where(~hold)[0]
+    times = pd.DatetimeIndex(frame.index)
+    label_end = pd.DatetimeIndex(frame["label_end"]).where(np.isfinite(y))
+    cut = holdout_cut_ts(times, holdout_months)
+    if cut is None and holdout_months > 0:
+        raise RuntimeError(f"{ticker}: market history is too short for the requested holdout")
+    train, hold = holdout_label_split(times, label_end, cut)
+    if holdout_months > 0 and not hold.any():
+        raise RuntimeError(f"{ticker}: no complete labels in requested holdout")
+    train_idx = np.flatnonzero(train)
     min_rows = 2000
     if len(train_idx) < min_rows:
         raise RuntimeError(
             f"{ticker}: not enough non-holdout rows ({len(train_idx)} < {min_rows})"
         )
 
-    folds = purged_kfold_time_indices(
-        times[train_idx], n_splits=n_splits, embargo_bars=horizon
-    )
+    folds = forward_label_folds(times[train_idx], label_end[train_idx], n_splits=n_splits)
     fold_ics: list[float] = []
     min_leaf = 80 if len(train_idx) > 8000 else 40
     for fi, (tr_rel, va_rel) in enumerate(folds):
         tr, va = train_idx[tr_rel], train_idx[va_rel]
         model, backend = _fit_regressor(
-            X[tr], y[tr], X[va], y[va], min_leaf=min_leaf
+            X[tr], y[tr], min_leaf=min_leaf, rounds=500, leaves=48
         )
         p = _predict(model, backend, X[va])
         ic = _ts_ic(y[va], p)
         fold_ics.append(ic)
         log.info("%s fold=%s ts_ic=%.4f n=%s", ticker, fi, ic, len(va))
 
-    cut80 = int(len(train_idx) * 0.8)
-    tr, va = train_idx[:cut80], train_idx[cut80:]
-    model, backend = _fit_regressor(X[tr], y[tr], X[va], y[va], min_leaf=min_leaf)
-    p_va = _predict(model, backend, X[va])
+    model, backend = _fit_regressor(
+        X[train_idx], y[train_idx], min_leaf=min_leaf, rounds=500, leaves=48
+    )
     metrics: dict[str, Any] = {
+        **validation_metadata(times[train_idx], label_end[train_idx], cut),
         "mode": "per_ticker",
         "ticker": ticker,
         "cv_ts_ic_mean": float(np.mean(fold_ics)) if fold_ics else 0.0,
         "cv_ts_ics": fold_ics,
-        "val_ts_ic": _ts_ic(y[va], p_va),
+        "val_ts_ic": fold_ics[-1],
         "backend": backend,
         "horizon": horizon,
         "holdout_months": holdout_months,

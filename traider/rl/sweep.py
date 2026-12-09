@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
-import math
+import re
+import tempfile
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,10 +18,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from traider.eval.metrics import summarize_equity_path
+from traider.eval.metrics import summarize_equity_path, trailing_year_performance
+from traider.logutil import rl_simulations_dir
 from traider.rl.algorithms import AgentSpec, default_agent_roster
 from traider.rl.backtest import backtest_policy
+from traider.rl.evaluation import holdout_fields, leaderboard_row, validation_fields
+from traider.rl.execution import bar_clock, execution_options
 from traider.rl.features import DEFAULT_TOP10, DEFAULT_TOP30, prepare_rl_packs
+from traider.rl.selection import finite_metric, passes_val_filter, select_sleeves, val_rank_key
 from traider.rl.train import train_agent
 from traider.rl.trend import evaluate_trend_sleeves
 
@@ -28,12 +33,6 @@ logger = logging.getLogger(__name__)
 
 UNIVERSES = {"top10": DEFAULT_TOP10, "top30": DEFAULT_TOP30}
 MIN_TIMESTEPS = 12_000  # floor when scaling the roster down for smoke runs
-
-_VAL_KEYS = ("val_ret", "val_sharpe", "val_buy_hold_ret")
-# Reject lucky one-shot holds and extreme drawdowns seen on validation.
-MIN_VAL_TRADES = 5
-MAX_VAL_DD = -0.35
-TOP_SLEEVES = 6
 
 
 def _utc() -> str:
@@ -49,99 +48,6 @@ def _scale_roster(roster: list[AgentSpec], timesteps_scale: float) -> list[Agent
     ]
 
 
-def _empty_row(spec: AgentSpec, ticker: str, run_id: str) -> dict[str, Any]:
-    return {
-        "run_id": run_id,
-        "ticker": ticker,
-        "agent": spec.name,
-        "algo": spec.algo,
-        "seed": spec.seed,
-        "leverage": spec.leverage,
-        "ok": False,
-        "error": None,
-        "policy": None,
-        "val_ret": None,
-        "val_sharpe": None,
-        "val_buy_hold_ret": None,
-        "val_n_trades": None,
-        "val_max_dd": None,
-        "ret": None,
-        "ann_ret": None,
-        "max_dd": None,
-        "sharpe": None,
-        "n_trades": None,
-        "n_orders": None,
-        "buy_hold_ret": None,
-        "sim_dir": None,
-    }
-
-
-def _finite(x: Any) -> bool:
-    return isinstance(x, (int, float)) and math.isfinite(x)
-
-
-def val_rank_key(row: dict[str, Any]) -> tuple[float, float, float]:
-    """Validation-only ordering: trade-adjusted Sharpe, then val return.
-
-    Trade adjustment down-weights lucky one-hold Sharpe spikes without using
-    the frozen test split.
-    """
-    sharpe, ret = row.get("val_sharpe"), row.get("val_ret")
-    n_trades = row.get("val_n_trades")
-    trade_factor = 1.0
-    if _finite(n_trades):
-        trade_factor = math.sqrt(min(max(float(n_trades), 1.0), 40.0) / 40.0)
-    adj = (float(sharpe) * trade_factor) if _finite(sharpe) else -math.inf
-    return (
-        adj,
-        float(ret) if _finite(ret) else -math.inf,
-        float(n_trades) if _finite(n_trades) else -math.inf,
-    )
-
-
-def passes_val_filter(row: dict[str, Any]) -> bool:
-    """Sleeve admission on validation only.
-
-    Requires positive val return that beats val buy&hold, Sharpe > 0, enough
-    action changes (rejects stuck one-trade holds), and capped val drawdown.
-    """
-    if not row.get("ok") or not row.get("sim_dir"):
-        return False
-    if not all(_finite(row.get(k)) for k in _VAL_KEYS):
-        return False
-    n_trades = row.get("val_n_trades")
-    max_dd = row.get("val_max_dd")
-    if not _finite(n_trades) or int(n_trades) < MIN_VAL_TRADES:
-        return False
-    if not _finite(max_dd) or float(max_dd) < MAX_VAL_DD:
-        return False
-    return (
-        row["val_ret"] > 0.0
-        and row["val_ret"] > row["val_buy_hold_ret"]
-        and row["val_sharpe"] > 0.0
-    )
-
-
-def select_sleeves(rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], float]]:
-    """Best val-ranked admissible agent per ticker, equal-weighted top sleeves.
-
-    Equal weights reduce concentration on noisy extreme val Sharpe. Ranking
-    still uses validation metrics only; returns [] when nothing is admissible.
-    """
-    best: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        if not passes_val_filter(row):
-            continue
-        cur = best.get(row["ticker"])
-        if cur is None or val_rank_key(row) > val_rank_key(cur):
-            best[row["ticker"]] = row
-    chosen = sorted(best.values(), key=val_rank_key, reverse=True)[:TOP_SLEEVES]
-    if not chosen:
-        return []
-    w = 1.0 / float(len(chosen))
-    return [(r, w) for r in chosen]
-
-
 def _train_one(
     spec: AgentSpec,
     *,
@@ -155,8 +61,12 @@ def _train_one(
     val_months: int,
     run_id: str,
     n_envs: int,
+    select_checkpoint: bool,
+    execution: dict[str, float],
 ) -> dict[str, Any]:
-    row = _empty_row(spec, ticker, run_id)
+    row = leaderboard_row(
+        ticker, run_id, agent=spec.name, algo=spec.algo, seed=spec.seed, leverage=spec.leverage,
+    )
     try:
         train_meta = train_agent(
             spec,
@@ -170,6 +80,8 @@ def _train_one(
             run_id=run_id,
             n_envs=n_envs,
             packs=packs,
+            execution=execution,
+            select_checkpoint=select_checkpoint,
         )
     except Exception as exc:
         logger.exception("train failed run_id=%s", run_id)
@@ -178,24 +90,21 @@ def _train_one(
 
     policy = Path(train_meta["policy_path"])
     row["policy"] = str(policy)
+    row["selected_timesteps"] = train_meta["selected_timesteps"]
+    row["checkpoint_validation"] = train_meta["checkpoint_validation"]
 
     def _evaluate(split: str) -> dict[str, Any]:
         sim_name = f"sim_{run_id}" if split == "test" else f"sim_{split}_{run_id}"
         return backtest_policy(
             policy_path=policy,
             data_dir=data_dir,
-            out_dir=Path("logs/simulations") / sim_name,
+            out_dir=rl_simulations_dir() / sim_name,
             split=split,
             packs=packs,
         )
 
     try:
-        val_bt = _evaluate("val")
-        row["val_ret"] = val_bt.get("ret")
-        row["val_sharpe"] = val_bt.get("sharpe")
-        row["val_buy_hold_ret"] = val_bt.get("buy_hold_ret")
-        row["val_n_trades"] = val_bt.get("n_trades")
-        row["val_max_dd"] = val_bt.get("max_dd")
+        row.update(validation_fields(_evaluate("val")))
     except Exception as exc:
         logger.exception("val failed run_id=%s", run_id)
         row["error"] = f"val: {exc}"
@@ -209,20 +118,7 @@ def _train_one(
         row["error"] = f"test: {exc}"
         return row
 
-    row.update(
-        {
-            "ok": bool(bt.get("ok")),
-            "ret": bt.get("ret"),
-            "ann_ret": bt.get("ann_ret"),
-            "max_dd": bt.get("max_dd"),
-            "sharpe": bt.get("sharpe"),
-            "n_trades": bt.get("n_trades"),
-            "n_orders": bt.get("n_orders"),
-            "buy_hold_ret": bt.get("buy_hold_ret"),
-            "sim_dir": bt.get("out_dir"),
-            "error": bt.get("error"),
-        }
-    )
+    row.update(holdout_fields(bt))
     return row
 
 
@@ -233,21 +129,22 @@ def build_portfolio(
     stamp: str,
     initial_cash: float = 1_000_000.0,
 ) -> dict[str, Any]:
-    """Val-selected, val-Sharpe-weighted book of per-ticker test equity curves.
-
-    Sleeve choice and weights come from validation metrics (see ``select_sleeves``);
-    the curves themselves are the frozen-test equity paths. Weights are held
-    constant (rebalanced every bar).
-    """
+    """Form the frozen-test portfolio from the validation-selected sleeves."""
     curves: list[pd.Series] = []
     used: list[tuple[dict[str, Any], float]] = []
     for row, weight in select_sleeves(rows):
-        eq_path = Path(row["sim_dir"]) / "equity.parquet"
-        if not eq_path.exists():
-            logger.warning("missing equity curve for %s: %s", row["ticker"], eq_path)
-            continue
+        sim_dir = row.get("sim_dir")
+        eq_path = Path(sim_dir) / "equity.parquet" if sim_dir else None
+        if eq_path is None or not eq_path.is_file():
+            return {
+                "ok": False,
+                "error": f"holdout equity missing for selected sleeve {row['ticker']}",
+                "n_tickers": 0,
+            }
         df = pd.read_parquet(eq_path)
-        s = df.set_index("time")["equity"].astype(float)
+        s = df.set_index("time")["equity"].astype(float).sort_index()
+        if s.empty or not s.index.is_unique or not np.isfinite(s).all() or s.iloc[0] <= 0:
+            return {"ok": False, "error": f"invalid holdout equity for {row['ticker']}", "n_tickers": 0}
         curves.append((s / float(s.iloc[0])).rename(row["ticker"]))
         used.append((row, weight))
 
@@ -262,8 +159,9 @@ def build_portfolio(
 
     weights = np.array([w for _, w in used], dtype=np.float64)
     weights /= weights.sum()
-    panel = pd.concat(curves, axis=1).sort_index().ffill().dropna(how="any")
-    if panel.empty:
+    last_common_time = min(curve.index[-1] for curve in curves)
+    panel = pd.concat(curves, axis=1).sort_index().ffill().dropna(how="any").loc[:last_common_time]
+    if len(panel) < 2 or (panel.iloc[0] <= 0).any():
         return {
             "ok": False,
             "error": "empty aligned portfolio panel",
@@ -271,14 +169,15 @@ def build_portfolio(
             "skipped": n_candidates,
         }
 
-    sleeve_rets = panel.pct_change().fillna(0.0)
+    sleeve_rets = panel.pct_change(fill_method=None).fillna(0.0)
     port_ret = sleeve_rets.to_numpy() @ weights
     equity = pd.Series((1.0 + port_ret).cumprod() * initial_cash, index=panel.index)
     times = [int(t) for t in equity.index.tolist()]
-    metrics = summarize_equity_path(
-        equity.to_numpy(dtype=np.float64), times=times, initial_capital=initial_cash
-    )
-    bh = [(float(r["buy_hold_ret"]), w) for (r, w) in used if _finite(r.get("buy_hold_ret"))]
+    _, days = bar_clock(pd.to_datetime(times, unit="s", utc=True))
+    values = equity.to_numpy(dtype=np.float64)
+    metrics = summarize_equity_path(values, times=times, day_ids=days, initial_capital=initial_cash)
+    trailing_year = trailing_year_performance(values, days, initial_capital=initial_cash)
+    bh = [(float(r["buy_hold_ret"]), w) for (r, w) in used if finite_metric(r.get("buy_hold_ret"))]
     bh_w = sum(w for _, w in bh)
     bh_weighted = sum(x * w for x, w in bh) / bh_w if bh_w > 0 else None
 
@@ -289,7 +188,10 @@ def build_portfolio(
         "ok": True,
         "kind": "rl_portfolio",
         "selection": "val_only",
-        "weighting": "equal top-K by trade-adjusted val Sharpe, constant, rebalanced per bar",
+        "weighting": "synthetic equal-weight blend of top validation-ranked sleeves",
+        "synthetic": True,
+        "portfolio_rebalance_costs_included": False,
+        "trailing_year": trailing_year,
         "n_tickers": len(used),
         "tickers": [r["ticker"] for r, _ in used],
         "skipped": n_candidates - len(used),
@@ -326,14 +228,21 @@ def build_portfolio(
 
 
 def _resolve_tickers(cfg: dict[str, Any]) -> list[str]:
-    if cfg.get("tickers"):
-        return [str(t).upper() for t in cfg["tickers"]]
-    if cfg.get("ticker"):
-        return [str(cfg["ticker"]).upper()]
-    universe = str(cfg.get("universe") or "top10").lower()
-    if universe not in UNIVERSES:
-        raise ValueError(f"unknown universe {universe!r} (use one of {sorted(UNIVERSES)})")
-    return list(UNIVERSES[universe])
+    if "tickers" in cfg:
+        names = cfg["tickers"]
+        if not isinstance(names, list) or not names:
+            raise ValueError("tickers must be a non-empty list of symbols")
+    elif cfg.get("ticker"):
+        names = [cfg["ticker"]]
+    else:
+        universe = str(cfg.get("universe") or "top10").lower()
+        if universe not in UNIVERSES:
+            raise ValueError(f"unknown universe {universe!r} (use one of {sorted(UNIVERSES)})")
+        names = UNIVERSES[universe]
+    tickers = list(dict.fromkeys(str(name).strip().upper() for name in names))
+    if not all(re.fullmatch(r"[A-Z0-9][A-Z0-9_.-]{0,31}", ticker) for ticker in tickers):
+        raise ValueError("invalid MOEX ticker symbol")
+    return tickers
 
 
 def run_sweep(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -345,18 +254,24 @@ def run_sweep(cfg: dict[str, Any]) -> dict[str, Any]:
     n_models = max(1, int(cfg.get("n_models") or 10))
     lookback_days = int(cfg.get("lookback_days") or 900)
     interval_minutes = int(cfg.get("interval_minutes") or 60)
-    holdout_months = int(cfg.get("holdout_months") or 6)
-    val_months = int(cfg.get("val_months") or 3)
-    timesteps_scale = float(cfg.get("timesteps_scale") or 1.0)
+    holdout_months = int(cfg.get("holdout_months", 6))
+    val_months = int(cfg.get("val_months", 3))
+    timesteps_scale = float(cfg.get("timesteps_scale", 1.0))
+    if not finite_metric(timesteps_scale) or timesteps_scale <= 0:
+        raise ValueError("timesteps_scale must be positive and finite")
+    if holdout_months <= 0 or val_months <= 0:
+        raise ValueError("RL sweep requires positive validation and holdout months")
+    execution = execution_options(cfg.get("execution"), training=True)
     n_envs = int(cfg.get("n_envs") or 2)
     use_alpha = bool(cfg.get("use_alpha", True))
+    select_checkpoint = bool(cfg.get("select_checkpoint", True))
     per_ticker_models = cfg.get("per_ticker_models")
     if per_ticker_models is None:
         per_ticker_models = n_models if len(tickers) == 1 else min(n_models, 3)
     per_ticker_models = max(1, int(per_ticker_models))
 
     roster = _scale_roster(default_agent_roster(per_ticker_models), timesteps_scale)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     logger.info(
         "sweep start tickers=%d agents_per_ticker=%d stamp=%s scale=%s val_months=%d alpha=%s",
         len(tickers),
@@ -382,7 +297,10 @@ def run_sweep(cfg: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             logger.exception("data prep failed ticker=%s", ticker)
             for i, spec in enumerate(roster):
-                row = _empty_row(spec, ticker, f"{ticker.lower()}_{spec.name}_{stamp}_{i:02d}")
+                row = leaderboard_row(
+                    ticker, f"{ticker.lower()}_{spec.name}_{stamp}_{i:02d}",
+                    agent=spec.name, algo=spec.algo, seed=spec.seed, leverage=spec.leverage,
+                )
                 row["error"] = f"data: {exc}"
                 rows.append(row)
             continue
@@ -402,6 +320,8 @@ def run_sweep(cfg: dict[str, Any]) -> dict[str, Any]:
                 val_months=val_months,
                 run_id=run_id,
                 n_envs=n_envs,
+                select_checkpoint=select_checkpoint,
+                execution=execution,
             )
             rows.append(row)
             logger.info(
@@ -417,7 +337,7 @@ def run_sweep(cfg: dict[str, Any]) -> dict[str, Any]:
         # Fast causal trend sleeves (no training) — compete for portfolio slots.
         try:
             trend_rows = evaluate_trend_sleeves(
-                packs, ticker=ticker, stamp=stamp, out_root=out_dir
+                packs, ticker=ticker, stamp=stamp, execution=execution
             )
             rows.extend(trend_rows)
             for tr in trend_rows:
@@ -434,44 +354,96 @@ def run_sweep(cfg: dict[str, Any]) -> dict[str, Any]:
 
     # Leaderboard: val-ranked; test columns are informational.
     ranked = sorted(rows, key=val_rank_key, reverse=True)
+    admitted = [row for row in ranked if passes_val_filter(row)]
+    selected_ids = {row["run_id"] for row, _ in select_sleeves(admitted)}
     for i, row in enumerate(ranked):
         row["rank"] = i + 1
+        row["selected"] = row["run_id"] in selected_ids
 
     best_per_ticker: list[dict[str, Any]] = []
     for ticker in tickers:
-        scored = [r for r in ranked if r["ticker"] == ticker and _finite(r.get("val_sharpe"))]
+        scored = [r for r in admitted if r["ticker"] == ticker]
         if scored:
             best_per_ticker.append(scored[0])
 
-    portfolio = build_portfolio(rows, out_dir=out_dir, stamp=stamp)
+    portfolio = build_portfolio(rows, out_dir=rl_simulations_dir(), stamp=stamp)
 
+    coverage = _ticker_coverage(tickers, ranked, portfolio, len(roster))
+    sb3_completed = any(row["policy"] and row["val_ok"] and row["test_ok"] for row in rows)
+    best = admitted[0] if admitted else None
+    best_policy = next((row for row in admitted if row.get("policy")), None)
     leaderboard = {
-        "ok": True,
+        "ok": sb3_completed,
+        "error": None if sb3_completed else "no RL agent completed validation and holdout",
+        "selection": "validation_only",
+        "execution": execution,
         "tickers": tickers,
         "n_tickers": len(tickers),
+        "coverage": coverage,
         "n_models": len(ranked),
         "per_ticker_models": len(roster),
         "val_months": val_months,
         "use_alpha": use_alpha,
         "created_at": _utc(),
         "stamp": stamp,
-        "best": ranked[0] if ranked else None,
+        "best": best,
+        "best_policy": best_policy,
         "best_per_ticker": best_per_ticker,
         "portfolio": portfolio,
         "models": ranked,
     }
-    (out_dir / "leaderboard.json").write_text(
-        json.dumps(leaderboard, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    if ranked:
-        (out_dir / "best.json").write_text(
-            json.dumps(ranked[0], ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-    portfolio_path = out_dir / "portfolio_best.json"
-    if portfolio.get("ok"):
-        portfolio_path.write_text(
-            json.dumps(portfolio, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-    else:
-        portfolio_path.unlink(missing_ok=True)  # never leave a stale book from an older run
+    _save_pointer(out_dir / "best.json", best_policy if sb3_completed else None)
+    _save_pointer(out_dir / "portfolio_best.json", portfolio if portfolio.get("ok") else None)
+    _save_pointer(out_dir / "leaderboard.json", leaderboard)
     return leaderboard
+
+
+def _ticker_coverage(
+    tickers: list[str], rows: list[dict[str, Any]], portfolio: dict[str, Any], planned_agents: int,
+) -> list[dict[str, Any]]:
+    included = set(portfolio.get("tickers", [])) if portfolio.get("ok") else set()
+    coverage: list[dict[str, Any]] = []
+    for ticker in tickers:
+        candidates = [row for row in rows if row["ticker"] == ticker]
+        agents = [row for row in candidates if row["algo"] != "trend"]
+        admitted = sum(passes_val_filter(row) for row in candidates)
+        selected = any(row["selected"] for row in candidates)
+        if ticker in included:
+            exclusion = None
+        elif selected:
+            exclusion = "holdout_unavailable"
+        elif admitted:
+            exclusion = "portfolio_limit"
+        elif any(row["val_ok"] for row in candidates):
+            exclusion = "validation_filter"
+        else:
+            exclusion = "no_validation"
+        coverage.append({
+            "ticker": ticker,
+            "requested_agents": planned_agents,
+            "trained_agents": sum(row.get("policy") is not None for row in agents),
+            "validated_agents": sum(row["val_ok"] for row in agents),
+            "holdout_agents": sum(row["test_ok"] for row in agents),
+            "trend_candidates": len(candidates) - len(agents),
+            "admitted_candidates": admitted,
+            "portfolio_selected": selected,
+            "portfolio_included": ticker in included,
+            "exclusion": exclusion,
+        })
+    return coverage
+
+
+def _save_pointer(path: Path, payload: dict[str, Any] | None) -> None:
+    if payload is None:
+        path.unlink(missing_ok=True)
+        return
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.write("\n")
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

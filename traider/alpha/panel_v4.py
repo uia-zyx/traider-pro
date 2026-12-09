@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from traider.alpha.cv import holdout_label_split
 from traider.data.holdout import holdout_cut_ts
 from traider.data.moex import load_ticker_ohlcv
 from traider.features.v4 import FEATURE_COLS, FEATURE_VERSION, add_cross_sectional_ranks, build_features_v4
-from traider.labels.triple_barrier import atr_barrier_labels, uniqueness_weights
+from traider.labels.triple_barrier import atr_barrier_labels
 from traider.logutil import get_logger
 
 log = get_logger("traider.alpha.panel")
@@ -52,6 +54,8 @@ def build_or_load_ticker_features(
     ``max_lag`` — rebuild if raw/backup end is more than this past feature end.
     Pass ``max_lag=None`` to keep the old “cache forever” behaviour (training).
     """
+    if lookback_days <= 0:
+        raise ValueError("lookback_days must be positive")
     store = store_root or (data_dir / "feature_store" / FEATURE_VERSION)
     path = store / f"{ticker}.parquet"
     cached: pd.DataFrame | None = None
@@ -96,15 +100,22 @@ def build_or_load_ticker_features(
             log.warning("feature staleness check failed %s: %s", ticker, e)
 
     if not stale and cached is not None:
-        return cached
+        start = pd.Timestamp(cached.index.max()).normalize() - pd.Timedelta(days=lookback_days)
+        return cached.loc[cached.index >= start]
 
     # load_ticker_ohlcv extends stale local backup via MOEX when needed
     raw = load_ticker_ohlcv(
         ticker, interval=10, lookback_days=lookback_days, data_dir=data_dir
     )
-    feats = build_features_v4(raw)
+    feats = build_features_v4(raw, bar_minutes=10)
     path.parent.mkdir(parents=True, exist_ok=True)
-    feats.to_parquet(path)
+    with NamedTemporaryFile(dir=path.parent, suffix=".parquet", delete=False) as tmp:
+        temp_path = Path(tmp.name)
+    try:
+        feats.to_parquet(temp_path)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return feats
 
 
@@ -119,9 +130,12 @@ def build_alpha_panel_v4(
     holdout_months: int = 6,
     max_rows_per_ticker: int | None = 80_000,
 ) -> dict[str, Any]:
+    if max_horizon < 1:
+        raise ValueError("max_horizon must be positive")
     data_dir = Path(data_dir)
     chunks: list[pd.DataFrame] = []
-    for t in tickers:
+    failures: list[str] = []
+    for t in dict.fromkeys(tickers):
         try:
             df = build_or_load_ticker_features(
                 t, data_dir, lookback_days=lookback_days, max_lag=None
@@ -129,8 +143,10 @@ def build_alpha_panel_v4(
         except Exception as e:
             log.warning("skip_ticker", extra={"ticker": t})
             log.warning("%s: %s", t, e)
+            failures.append(f"{t}: {e}")
             continue
         if len(df) < max_horizon + 200:
+            failures.append(f"{t}: only {len(df)} bars for horizon {max_horizon}")
             continue
         if max_rows_per_ticker and len(df) > max_rows_per_ticker:
             df = df.iloc[-max_rows_per_ticker:].copy()
@@ -141,57 +157,83 @@ def build_alpha_panel_v4(
             sl_atr=sl_atr,
             max_horizon=max_horizon,
         )
-        # drop incomplete horizon tail
         usable = len(df) - max_horizon
-        part = df.iloc[:usable].copy()
-        part["y"] = (lab["label"].to_numpy()[:usable] == 1).astype(np.float32)
-        part["ret_at_exit"] = lab["ret_at_exit"].to_numpy()[:usable]
-        part["bars_held"] = lab["bars_held"].to_numpy()[:usable]
-        part["sample_w"] = uniqueness_weights(part["bars_held"].to_numpy(), usable)
+        part = df.copy()
+        held = lab["bars_held"].to_numpy().astype(np.int64)
+        part["y"] = (lab["label"].to_numpy() == 1).astype(np.float32)
+        part["ret_at_exit"] = lab["ret_at_exit"].to_numpy()
+        part["bar_id"] = np.arange(len(df))
+        part["bars_held"] = held
+        # Use the full source-bar horizon so fold inclusion cannot depend on the
+        # realized barrier hit time.
+        part["label_end"] = df.index.to_series().shift(-max_horizon)
+        part["usable_label"] = (np.arange(len(df)) < usable) & (held > 0) & np.isfinite(part["ret_at_exit"])
         part["ticker"] = t
         chunks.append(part)
         log.info(
             "panel_ticker rows=%s pos=%.4f",
-            len(part),
-            float(part["y"].mean()),
+            usable,
+            float(part["y"].iloc[:usable].mean()),
             extra={"ticker": t},
         )
 
+    if failures:
+        raise RuntimeError("alpha universe has missing data: " + "; ".join(failures))
     if not chunks:
         raise RuntimeError("alpha panel empty")
 
     panel = pd.concat(chunks, axis=0).sort_index()
+    cut = holdout_cut_ts(pd.DatetimeIndex(panel.index), holdout_months)
+    if cut is None and holdout_months > 0:
+        raise RuntimeError("not enough market history for the requested alpha holdout")
     panel = add_cross_sectional_ranks(panel)
+    panel = panel.loc[panel.pop("usable_label")].copy()
     feat_cols = [c for c in FEATURE_COLS if c in panel.columns]
     feat_cols += [c for c in panel.columns if c.startswith("cs_rank_")]
 
-    cut = holdout_cut_ts(pd.DatetimeIndex(panel.index), holdout_months)
-    if cut is not None:
-        mask = panel.index >= cut
-        in_holdout = np.asarray(mask, dtype=bool)
-    else:
-        in_holdout = np.zeros(len(panel), dtype=bool)
+    train, holdout = holdout_label_split(panel.index, pd.DatetimeIndex(panel["label_end"]), cut)
+    if holdout_months > 0 and not holdout.any():
+        raise RuntimeError("requested alpha holdout has no complete labels")
 
     X = panel[feat_cols].to_numpy(np.float32)
     y = panel["y"].to_numpy(np.float32)
-    w = panel["sample_w"].to_numpy(np.float64)
     ret = panel["ret_at_exit"].to_numpy(np.float64)
     return {
         "X": X,
         "y": y,
-        "w": w,
         "ret": ret,
         "feat_cols": feat_cols,
-        "in_holdout": in_holdout,
+        "in_train": train,
+        "in_holdout": holdout,
+        "holdout_cut": cut,
         "panel": panel,
         "meta": {
             "feature_version": FEATURE_VERSION,
             "pt_atr": pt_atr,
             "sl_atr": sl_atr,
             "max_horizon": max_horizon,
+            "holdout_months": holdout_months,
             "holdout_cut": str(cut) if cut is not None else None,
             "tickers": tickers,
             "n_rows": int(len(panel)),
             "pos_rate": float(y.mean()),
         },
     }
+
+
+def partition_weights(panel: pd.DataFrame, rows: np.ndarray) -> np.ndarray:
+    """Average uniqueness using only the label events in the supplied partition."""
+    events = panel.iloc[rows]
+    weights = np.empty(len(events), dtype=np.float64)
+    for positions in events.groupby("ticker", sort=False).indices.values():
+        part = events.iloc[positions]
+        start = part["bar_id"].to_numpy(np.int64)
+        start = start - start.min()
+        end = start + part["bars_held"].to_numpy(np.int64) + 1
+        delta = np.zeros(int(end.max()) + 1, dtype=np.int64)
+        np.add.at(delta, start, 1)
+        np.add.at(delta, end, -1)
+        inv_concurrency = 1.0 / np.maximum(1, np.cumsum(delta)[:-1])
+        prefix = np.concatenate(([0.0], np.cumsum(inv_concurrency)))
+        weights[positions] = (prefix[end] - prefix[start]) / (end - start)
+    return weights

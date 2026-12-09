@@ -7,11 +7,20 @@ export type Readiness = {
   parts?: Record<string, number>
 }
 
+export type TrailingYear = {
+  start: string
+  end: string
+  n_days: number
+  ret: number
+  max_dd: number
+}
+
 export type LabQuality = {
   architecture?: string
   readiness: Readiness
   summary: {
     mean_sharpe?: number | null
+    trailing_year?: TrailingYear | null
     mean_ret?: number | null
     median_ret?: number | null
     frac_positive?: number | null
@@ -20,6 +29,16 @@ export type LabQuality = {
     criterion_sharpe_ge_1?: boolean
     cv_rank_ic_mean?: number | null
     holdout_rank_ic?: number | null
+    oos_sharpe?: number | null
+    oos_days?: number | null
+    oos_trades?: number | null
+    oos_folds?: number | null
+    target_min_days?: number
+    target_min_trades?: number
+    target_min_folds?: number
+    target_sharpe_min?: number
+    target_sharpe_max?: number
+    target_status?: "unverified" | "below" | "reached"
     blend_sharpe?: number | null
     blend_criterion?: boolean | null
     score_basis?: "blend" | "alpha_wf" | string | null

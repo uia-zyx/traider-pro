@@ -3,7 +3,13 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from traider.alpha.cv import purged_kfold_indices, purged_kfold_time_indices
+from traider.alpha.cv import (
+    forward_label_folds,
+    holdout_label_split,
+    purged_kfold_indices,
+    purged_kfold_time_indices,
+)
+from traider.alpha.rank_labels import rank_labels
 from traider.labels.triple_barrier import atr_barrier_labels, triple_barrier_labels
 
 
@@ -51,3 +57,27 @@ def test_pct_barrier_profit():
     px = np.array([100.0] * 10 + [106.0] * 5)
     lab = triple_barrier_labels(px, pt=0.05, sl=0.02, max_horizon=20)
     assert int(lab["label"].iloc[0]) == 1
+
+
+def test_forward_folds_and_frozen_holdout_purge_sparse_label_ends():
+    bars = pd.date_range("2025-01-01", periods=360, freq="10min")
+    times = bars.repeat(3)
+    ends = times + pd.to_timedelta(np.tile([30, 70, 230], len(bars)), unit="min")
+    cut = bars[293]
+    train, holdout = holdout_label_split(times, ends, cut)
+    assert not train[times >= cut].any()
+    assert not train[ends >= cut].any()
+    assert not holdout[times < cut].any()
+    assert (~(train | holdout)).any()
+    folds = forward_label_folds(times[train], ends[train], n_splits=4)
+    for training, validation in folds:
+        assert ends[train][training].max() < times[train][validation].min()
+
+
+def test_residual_rank_waits_for_slowest_ticker_label():
+    starts = pd.DatetimeIndex(["2025-01-02 15:00"] * 3)
+    ends = pd.to_datetime(["2025-01-02 15:10", "2025-01-02 15:40", "2025-01-03 10:00"])
+    panel = pd.DataFrame({"fwd_ret_2": [0.02, 0.01, -0.02], "fwd_end_2": ends}, index=starts)
+    _, ranks, label_end = rank_labels(panel, 2)
+    np.testing.assert_allclose(ranks, [1.0, 2 / 3, 1 / 3])
+    assert (label_end == ends[-1]).all()

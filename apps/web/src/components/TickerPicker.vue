@@ -38,6 +38,8 @@ const props = withDefaults(
 const all = shallowRef<TickerInfo[]>([])
 const universe = shallowRef<Array<{ ticker: string; name?: string; source?: string }>>([])
 const query = ref("")
+const tickerText = ref("")
+const tickerError = ref("")
 const loading = ref(false)
 const fetching = ref(false)
 const error = ref("")
@@ -183,6 +185,20 @@ function selectAllFiltered() {
   scheduleAutoFetch()
 }
 
+function addTickers() {
+  const values = tickerText.value.toUpperCase().split(/[\s,;]+/).filter(Boolean)
+  const invalid = values.filter((ticker) => !/^[A-Z0-9][A-Z0-9_.-]{0,31}$/.test(ticker))
+  if (invalid.length) {
+    tickerError.value = `Проверьте символы: ${invalid.join(", ")}`
+    return
+  }
+  tickerError.value = ""
+  const merged = [...new Set([...selected.value, ...values])]
+  selected.value = unlimited.value ? merged : merged.slice(0, props.max)
+  tickerText.value = ""
+  scheduleAutoFetch()
+}
+
 function clear() {
   selected.value = []
 }
@@ -253,6 +269,14 @@ defineExpose({ load, all, fetchMissing, missingSelected })
         data-testid="ticker-search"
       />
     </div>
+    <div class="flex gap-2">
+      <Input
+        v-model="tickerText" class="min-w-0 flex-1" aria-label="Список тикеров"
+        placeholder="SBER, LKOH, GAZP" data-testid="ticker-paste" @keydown.enter.prevent="addTickers"
+      />
+      <Button type="button" variant="outline" :disabled="!tickerText.trim()" @click="addTickers">Добавить</Button>
+    </div>
+    <p v-if="tickerError" class="text-xs text-destructive" role="alert">{{ tickerError }}</p>
     <p v-if="hint" class="text-[11px] text-muted-foreground">{{ hint }}</p>
     <p v-if="error" class="text-xs text-destructive">{{ error }}</p>
     <p v-else-if="message" class="text-xs text-muted-foreground">{{ message }}</p>

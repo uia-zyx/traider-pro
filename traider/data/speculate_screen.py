@@ -22,7 +22,7 @@ def _data_roots(data_dir: str | Path) -> list[Path]:
 _INTERVAL_SUFFIXES = ("_10M", "_1H", "_1D", "_60M", "_30M", "_10", "_60", "_30", "_1")
 
 
-def _load_ohlcv(path: Path, *, max_rows: int = 4_000) -> pd.DataFrame | None:
+def _load_ohlcv(path: Path, interval: BarInterval, *, max_rows: int = 4_000) -> pd.DataFrame | None:
     try:
         df = pd.read_parquet(path)
     except Exception:
@@ -42,9 +42,30 @@ def _load_ohlcv(path: Path, *, max_rows: int = 4_000) -> pd.DataFrame | None:
         if opt in cols:
             rename[cols[opt]] = opt
     out = out.rename(columns=rename).dropna(subset=["close", "volume"])
+    if path.stem.upper().endswith(("_10M", "_10")):
+        from traider.data.resample import resample_ohlcv
+
+        if "begin" in df:
+            out["begin"] = pd.to_datetime(df.loc[out.index, "begin"])
+        elif isinstance(out.index, pd.DatetimeIndex):
+            out["begin"] = out.index
+        else:
+            return None
+        if not {"open", "high", "low"} <= set(out.columns):
+            return None
+        out = resample_ohlcv(out, 60 if interval == "1h" else 24)
     if len(out) > max_rows:
         out = out.iloc[-max_rows:]
     return out
+
+
+def _local_tickers(data_dir: str | Path) -> list[str]:
+    return sorted({
+        path.stem.rsplit("_", 1)[0].upper()
+        for root in _data_roots(data_dir)
+        for path in root.glob("**/*.parquet")
+        if path.stem.upper().endswith(_INTERVAL_SUFFIXES)
+    })
 
 
 def _find_local_bar(data_dir: str | Path, ticker: str, interval: BarInterval) -> Path | None:
@@ -224,16 +245,25 @@ def screen_speculate(
     """1) Filter TQBR via MOEX ISS API  2) Score survivors on 1h/1d OHLC."""
     from traider.data.moex import fetch_tqbr_board_ref
 
-    board = fetch_tqbr_board_ref(force=bool(force_board))
+    board = []
+    if fetch_remote or force_board:
+        try:
+            board = fetch_tqbr_board_ref(force=bool(force_board))
+        except (OSError, RuntimeError, ValueError):
+            if force_board or not _local_tickers(data_dir):
+                raise
     pre = _board_prefilter(
         board,
         top_n=min(int(top_n), 40),
         min_valtoday=float(min_valtoday),
         min_price=float(min_price),
     )
-    if not pre:
-        # fallback: ignore valtoday floor (stale board cache may lack VALTODAY)
+    if not pre and board:
+        # A stale board cache may lack VALTODAY.
         pre = _board_prefilter(board, top_n=min(int(top_n), 40), min_valtoday=0.0, min_price=min_price)
+    offline = not board
+    if offline:
+        pre = [{"ticker": ticker, "board_score": None} for ticker in _local_tickers(data_dir)]
 
     ranked: list[dict[str, Any]] = []
     for i, brow in enumerate(pre):
@@ -241,21 +271,28 @@ def screen_speculate(
             break
         t = str(brow["ticker"])
         path = _find_local_bar(data_dir, t, interval)
-        df = _load_ohlcv(path) if path else None
+        df = _load_ohlcv(path, interval) if path else None
         source = "local"
-        if df is None and fetch_remote:
+        if df is None and fetch_remote and not offline:
             df = _fetch_remote_bars(t, interval)
             source = "moex_api"
         metrics = _score_frame(df) if df is not None and len(df) >= min_bars else None
+        if metrics and metrics["median_volume"] < min_median_volume:
+            continue
+        if offline and (not metrics or float(df["close"].iloc[-1]) < min_price):
+            continue
         bar_score = float(metrics["score"]) if metrics else 0.0
-        # blend live board interest + bar structure
-        final = 0.45 * float(brow["board_score"]) + 0.55 * bar_score if metrics else float(brow["board_score"]) * 0.7
+        board_score = brow["board_score"]
+        if offline:
+            final = bar_score
+        else:
+            final = 0.45 * float(board_score) + 0.55 * bar_score if metrics else float(board_score) * 0.7
         ranked.append(
             {
                 "ticker": t,
                 "name": brow.get("name") or t,
                 "score": round(final, 4),
-                "board_score": round(float(brow["board_score"]), 4),
+                "board_score": round(float(board_score), 4) if board_score is not None else None,
                 "bar_score": round(bar_score, 4) if metrics else None,
                 "median_volume": round(float(metrics["median_volume"]), 1) if metrics else None,
                 "bars": int(metrics["bars"]) if metrics else None,
@@ -287,6 +324,8 @@ def build_and_save_speculate(
     **kwargs: Any,
 ) -> dict[str, Any]:
     rows = screen_speculate(data_dir, **kwargs)
+    if not rows:
+        raise ValueError("Нет инструментов с подходящими данными для скрининга")
     tickers = [str(r["ticker"]).upper() for r in rows]
     payload = {
         "tickers": tickers,

@@ -7,6 +7,7 @@ import os
 import sys
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 _run_id: ContextVar[str] = ContextVar("run_id", default="")
@@ -29,6 +30,11 @@ class JsonFormatter(logging.Formatter):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
         return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def rl_simulations_dir() -> Path:
+    """Storage root for RL equity and simulation reports served by the API."""
+    return Path(os.environ.get("LOG_DIR", "logs/traider")).parent / "simulations"
 
 
 def setup_logging(level: str | None = None) -> None:

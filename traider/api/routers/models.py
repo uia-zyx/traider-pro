@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
 from traider.api.deps import checkpoint_dir, log_dir
+from traider.api.equity import equity_series
+from traider.api.job_results import read_job_json
 
 router = APIRouter(prefix="/models", tags=["models"])
 
@@ -16,7 +18,7 @@ def _safe_id(model_id: str) -> Path:
         raise HTTPException(status_code=400, detail="invalid id")
     root = checkpoint_dir().resolve()
     path = (root / model_id).resolve()
-    if not str(path).startswith(str(root)):
+    if not path.is_relative_to(root):
         raise HTTPException(status_code=400, detail="invalid id")
     if not path.exists() or not path.is_file():
         raise HTTPException(status_code=404, detail="model not found")
@@ -130,9 +132,25 @@ def rl_leaderboard() -> dict:
     if not path.exists():
         return {"ok": True, "models": [], "best": None, "n_models": 0}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return read_job_json(path)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/rl/portfolio/equity")
+def rl_portfolio_equity(limit: int = Query(default=5000, ge=100, le=50_000)) -> dict:
+    portfolio = rl_leaderboard().get("portfolio")
+    out_dir = portfolio.get("out_dir") if isinstance(portfolio, dict) else None
+    if not isinstance(out_dir, str):
+        raise HTTPException(status_code=404, detail="portfolio equity not found")
+    root = (checkpoint_dir() / "rl").resolve()
+    run = Path(out_dir).resolve()
+    if run.parent != root or not run.name.startswith("portfolio_"):
+        raise HTTPException(status_code=404, detail="portfolio equity not found")
+    path = (run / "equity.parquet").resolve()
+    if path.parent != run:
+        raise HTTPException(status_code=404, detail="portfolio equity not found")
+    return equity_series(path, limit)
 
 
 @router.post("/rl/squeeze")
@@ -159,17 +177,22 @@ def get_model_query(id: str) -> dict:
 def get_metrics_query(id: str) -> dict:
     path = _safe_id(id)
     meta = _load_meta_near(path) or {}
-    e2e = log_dir().parent / "backtest_alpha_holdout" / "e2e_metrics.json"
-    e2e70 = log_dir().parent / "backtest_alpha_holdout_70" / "e2e_metrics.json"
-    extra = {}
-    for p in (e2e70, e2e):
-        if p.exists():
+    root = log_dir().parent
+    reports = [
+        *root.glob("backtest_alpha*/e2e_metrics.json"),
+        *(root / "sims").glob("*/e2e_metrics.json"),
+    ]
+    extra = None
+    if path.suffix == ".joblib":
+        for report in sorted(reports, key=lambda p: p.stat().st_mtime, reverse=True):
             try:
-                extra = json.loads(p.read_text(encoding="utf-8"))
-                extra["_source"] = str(p)
-                break
-            except Exception:
+                metrics = read_job_json(report)
+            except (OSError, ValueError):
                 continue
+            model_path = metrics.get("model_path")
+            if isinstance(model_path, str) and Path(model_path).resolve() == path:
+                extra = {**metrics, "_source": str(report)}
+                break
     return {"id": _rel_id(path), "metrics": {**meta, "e2e": extra or None}}
 
 

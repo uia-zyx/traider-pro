@@ -8,6 +8,7 @@ JobType = Literal[
     "train_alpha",
     "train_alpha_rank",
     "nested_wf_rank",
+    "policy_benchmark",
     "backtest_alpha",
     "build_features",
     "screen_universe",

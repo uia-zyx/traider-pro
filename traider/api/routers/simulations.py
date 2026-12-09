@@ -8,6 +8,7 @@ import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 
 from traider.api.deps import log_dir
+from traider.api.equity import equity_series
 
 router = APIRouter(prefix="/sims", tags=["sims"])
 
@@ -140,18 +141,7 @@ def get_sim(run_id: str) -> dict:
 
 @router.get("/{run_id}/equity")
 def sim_equity(run_id: str, limit: int = Query(default=5000, ge=100, le=50_000)) -> dict:
-    path = _resolve_run(run_id) / "equity.parquet"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="equity not found")
-    df = pd.read_parquet(path)
-    if len(df) > limit:
-        step = max(1, len(df) // limit)
-        df = df.iloc[::step]
-    return {
-        "time": df["time"].astype(int).tolist(),
-        "equity": df["equity"].astype(float).tolist(),
-        "n": int(len(df)),
-    }
+    return equity_series(_resolve_run(run_id) / "equity.parquet", limit)
 
 
 @router.get("/{run_id}/trades")

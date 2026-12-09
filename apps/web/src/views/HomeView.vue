@@ -41,7 +41,7 @@ async function loadLive() {
 
 function open(id?: string) {
   if (id) rl.select(id)
-  void router.push("/lab")
+  void router.push(id ? "/rl" : "/lab")
 }
 
 onMounted(async () => {
@@ -56,9 +56,9 @@ onMounted(async () => {
       <h1 class="font-display text-2xl font-semibold tracking-[0.04em]">TRAIDER</h1>
       <p class="mt-1 text-sm text-muted-foreground">
         <template v-if="hasRl">
-          {{ rl.board.length }} моделей · {{ rl.tickers.length }} акций
+          {{ rl.board.length }} моделей · {{ rl.settings.tickers.length }} акций
         </template>
-        <template v-else>Обучение на {{ rl.tickers.length || 30 }} акциях MOEX</template>
+        <template v-else>Обучение на {{ rl.settings.tickers.length || 30 }} акциях MOEX</template>
       </p>
     </div>
 
@@ -77,14 +77,15 @@ onMounted(async () => {
       />
       <Stat v-else label="Капитал" value="—" hint="не подключено" tone="muted" />
       <Stat
-        label="Доходность"
-        :value="pct(rl.portfolioRet)"
-        :tone="tone(rl.portfolioRet)"
+        label="Доходность RL"
+        hint="Отложенный тест портфеля"
+        :value="pct(rl.portfolio?.ret)"
+        :tone="tone(rl.portfolio?.ret)"
       />
     </div>
 
-    <Panel v-if="rl.equity.length" title="Кривая капитала">
-      <EquityChart :equity="rl.equity" :times="rl.times" :height="180" />
+    <Panel v-if="rl.portfolioEquity.equity.length > 1" title="Кривая капитала">
+      <EquityChart :equity="rl.portfolioEquity.equity" :times="rl.portfolioEquity.time" :height="180" />
     </Panel>
 
     <Panel v-if="top.length || alpha.models.length" title="Лучшие модели" body-class="!p-0">
@@ -118,6 +119,6 @@ onMounted(async () => {
     <div v-else-if="ready" class="text-sm text-muted-foreground">
       Моделей пока нет — откройте Лабораторию.
     </div>
-    <p v-if="rl.error" class="text-sm text-destructive">{{ rl.error }}</p>
+    <p v-if="rl.boardError" class="text-sm text-destructive">{{ rl.boardError }}</p>
   </div>
 </template>

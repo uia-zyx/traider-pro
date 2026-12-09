@@ -162,3 +162,41 @@ def test_default_universe_has_local_data():
         pytest.skip("local MOEX backup not mounted")
     missing = [t for t in DEFAULT_TOP30 if not (root / f"{t}_10m.parquet").exists()]
     assert not missing, f"no 10m backup for: {missing}"
+
+
+def test_selected_sleeves_do_not_depend_on_holdout_availability(tmp_path):
+    base = dict(val_ret=0.05, val_bh=0.0, val_sharpe=1.0)
+    val_winner = _row("A", agent="winner", ok=False, sim_dir=None, **base)
+    val_winner.update(val_ok=True, val_stability_sharpe=2.0, val_windows=[{}])
+    other = _row("A", agent="other", **base)
+    other.update(val_ok=True, val_stability_sharpe=1.0, val_windows=[{}])
+    assert [row["agent"] for row, _ in select_sleeves([val_winner, other])] == ["winner"]
+    result = build_portfolio([val_winner, other], out_dir=tmp_path, stamp="t")
+    assert not result["ok"]
+    assert "holdout equity missing" in result["error"]
+
+
+def test_high_full_validation_sharpe_cannot_hide_regime_instability():
+    row = _row("A", val_ret=0.3, val_bh=0.0, val_sharpe=7.0)
+    row.update(val_ok=True, val_stability_sharpe=-0.3, val_windows=[{}, {}])
+    assert not passes_val_filter(row)
+
+
+def test_year_of_synthetic_portfolio_is_reported_as_synthetic(tmp_path):
+    start = pd.Timestamp("2025-01-03 18:00", tz="Europe/Moscow")
+    end = pd.Timestamp("2026-01-05 18:00", tz="Europe/Moscow")
+    observed = pd.date_range(start, end, freq="B")
+    sim = tmp_path / "sber"
+    sim.mkdir()
+    pd.DataFrame({
+        "time": observed.as_unit("s").asi8,
+        "equity": 1_000_000.0 * 1.008 ** np.arange(len(observed)),
+    }).to_parquet(sim / "equity.parquet")
+    result = build_portfolio(
+        [_row("SBER", val_ret=0.1, val_bh=0.0, val_sharpe=1.0, sim_dir=str(sim))],
+        out_dir=tmp_path, stamp="t",
+    )
+    assert result["trailing_year"]["ret"] > 5.0
+    assert result["trailing_year"]["max_dd"] == 0.0
+    assert result["synthetic"] is True
+    assert result["portfolio_rebalance_costs_included"] is False

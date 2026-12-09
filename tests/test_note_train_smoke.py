@@ -1,10 +1,12 @@
 """Fast smoke gates for note_torch train stack (no full PPO)."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -28,14 +30,126 @@ def test_score_safe_prefers_controlled_dd(note_mods):
     aggressive = {"ret": 0.54, "sharpe": 0.99, "max_dd": -0.33, "active_bar_frac": 1.0, "n_trades": 21}
     controlled = {"ret": 0.41, "sharpe": 1.29, "max_dd": -0.18, "active_bar_frac": 0.94, "n_trades": 34}
     assert note_run._score_safe(controlled) > note_run._score_safe(aggressive)
-    # Holdout pick must prefer ~18% DD over +37%/-38% blow-up
+    # Validation prefers a controlled drawdown over the larger gain.
     blowup = {"ret": 0.37, "sharpe": 0.75, "max_dd": -0.38, "active_bar_frac": 1.0, "n_trades": 121}
     calm = {"ret": 0.22, "sharpe": 1.05, "max_dd": -0.15, "active_bar_frac": 0.82, "n_trades": 40}
-    assert note_run._score_holdout(calm) > note_run._score_holdout(blowup)
+    assert note_run._score_validation(calm) > note_run._score_validation(blowup)
     # Prefer high-Sharpe calmer book over mediocre Sharpe
     high_sh = {"ret": 0.20, "sharpe": 3.5, "max_dd": -0.12, "active_bar_frac": 0.7, "n_trades": 28}
     mid_sh = {"ret": 0.28, "sharpe": 1.1, "max_dd": -0.14, "active_bar_frac": 0.75, "n_trades": 35}
-    assert note_run._score_holdout(high_sh) > note_run._score_holdout(mid_sh)
+    assert note_run._score_validation(high_sh) > note_run._score_validation(mid_sh)
+
+
+def test_daily_sharpe_uses_session_closes(note_mods):
+    _, _, note_run = note_mods
+    day_ids = np.array([1, 1, 2, 2, 3])
+    metrics = note_run._summarize_equity([1.0, 0.6, 1.1, 1.9, 0.99, 1.089], day_ids)
+    returns = np.array([0.1, -0.1, 0.1])
+    assert metrics["n_days"] == 3
+    assert metrics["sharpe"] == pytest.approx(returns.mean() / returns.std(ddof=1) * np.sqrt(252))
+    assert metrics["max_dd"] == pytest.approx(0.99 / 1.9 - 1.0)
+
+
+def test_note_reports_all_missing_selected_tickers(note_mods, tmp_path):
+    features, _, _ = note_mods
+    with pytest.raises(FileNotFoundError, match="LKOH, SBER, GAZP"):
+        features.build_execution_panel(tmp_path, ["LKOH", "SBER", "GAZP"])
+
+
+def test_note_calendar_holdout_measures_an_observed_year(note_mods):
+    _, _, note_run = note_mods
+    days = note_run._session_ids(pd.bdate_range("2023-01-02", "2024-12-31"))
+    cut_v, cut_h = note_run._split_indices(
+        days, holdout_frac=0.20, holdout_months=12, val_frac=0.10, window=5, episode=20,
+    )
+    assert 0 < cut_v < cut_h
+    assert str(days[cut_h]) == "2024-01-01"
+
+    class CashPolicy:
+        def eval(self):
+            return self
+
+        def act_live(self, *_args, **_kwargs):
+            return torch.ones((1, 2), dtype=torch.long), None, None
+
+    context_days = days[cut_h - 5:]
+    features = torch.zeros(len(context_days), 2, 1)
+    prices = torch.full((len(context_days), 2), 100.0)
+    result = note_run.evaluate_walk(
+        CashPolicy(), features, prices, window=5, fee_rate=0.001, slippage=0.0,
+        max_slots=1, device="cpu", day_ids=context_days, report_trailing_year=True,
+    )
+    assert result["trailing_year"]["start"] == "2023-12-31"
+    assert result["trailing_year"]["end"] == "2024-12-31"
+    assert result["trailing_year"]["ret"] == 0.0
+    assert result["trailing_year"]["max_dd"] == 0.0
+
+
+def test_next_open_pnl_marks_existing_position_through_the_gap(note_mods):
+    _, note_arch, _ = note_mods
+    position = torch.tensor([0.0, 1.0])
+    target = torch.tensor([1.0, 0.0])
+    prev_close = torch.tensor([100.0, 100.0])
+    next_open = torch.tensor([140.0, 110.0])
+    next_close = torch.tensor([147.0, 50.0])
+    pnl = note_arch.next_open_pnl(
+        position, target, prev_close, next_open, next_close, cost=0.01, slot_weight=1.0,
+    )
+    assert pnl.item() == pytest.approx(1.10 * (1.0 + 0.05 - 0.02) - 1.0, abs=1e-6)
+
+
+def test_short_borrow_uses_calendar_days_and_pre_open_positions(note_mods):
+    _, note_arch, note_run = note_mods
+    days = note_run._session_ids(pd.to_datetime(["2024-01-05", "2024-01-08"]))
+    borrow = note_run._borrow_fractions(days, annual_rate=0.10)
+    assert borrow.tolist() == pytest.approx([0.0, 0.3 / 365])
+    price = torch.tensor([100.0])
+    pnl = note_arch.next_open_pnl(
+        torch.tensor([-1.0]), torch.tensor([0.0]), price, price, price,
+        cost=0.0, slot_weight=1.0, borrow=borrow[-1],
+    )
+    assert pnl.item() == pytest.approx(-0.3 / 365, abs=1e-6)
+
+
+def test_policy_settings_are_locked_before_holdout(note_mods, tmp_path, monkeypatch):
+    _, _, note_run = note_mods
+    sessions = pd.date_range("2024-01-01", periods=30, freq="B")
+    times = [d + pd.Timedelta(minutes=10 * k) for d in sessions for k in range(10)]
+    x = np.zeros((len(times), 2, 8), dtype=np.float32)
+    p = np.full((len(times), 2), 100.0, dtype=np.float32)
+    monkeypatch.setattr(note_run.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(note_run, "build_execution_panel", lambda *_: (x, p, p, times, ["A", "B"]))
+    monkeypatch.setattr(note_run, "_cuda_cleanup", lambda: None)
+    monkeypatch.setattr(note_run, "bc_pretrain", lambda *_, **__: None)
+    monkeypatch.setattr(
+        note_run, "_run_ppo_stage", lambda **kw: (None, 0.08, kw["sticky"], [])
+    )
+    monkeypatch.setattr(note_run, "evaluate_teacher_rule", lambda *_, **__: {
+        "ret": 0.0, "sharpe": 0.0, "n_trades": 0,
+    })
+    holdout_calls = []
+    val_calls = []
+    holdout_start = note_run._session_ids([sessions[24]])[0]
+
+    def evaluate(*_, conf_thresh, sticky_every, day_ids, **__):
+        on_holdout = day_ids[0] == holdout_start
+        candidate = (conf_thresh, sticky_every)
+        (holdout_calls if on_holdout else val_calls).append(candidate)
+        sharpe = -5.0 if on_holdout else 4.0 if candidate == (0.25, 54) else 1.0
+        return {
+            "ret": -0.10 if on_holdout else 0.1, "sharpe": sharpe, "max_dd": -0.1,
+            "active_bar_frac": 0.3, "n_trades": 3,
+            "conf_thresh": conf_thresh, "sticky_every": sticky_every,
+        }
+
+    monkeypatch.setattr(note_run, "evaluate_walk", evaluate)
+    cfg = json.loads((EXP / "config.json").read_text())
+    cfg.update(out_dir=str(tmp_path), ep_len=32, val_frac=0.20)
+    result = note_run.train(cfg)
+    assert len(set(val_calls)) > 1
+    assert holdout_calls == [(0.25, 54)]
+    assert result["best_val"]["sharpe"] == 4.0
+    assert result["holdout"]["sharpe"] == -5.0
 
 
 def test_evaluate_walk_sticky_runs_on_toy_panel(note_mods):
@@ -62,6 +176,31 @@ def test_evaluate_walk_sticky_runs_on_toy_panel(note_mods):
     assert "ret" in m and "sharpe" in m and "max_dd" in m
     assert m["n_bars"] > 0
     assert m["sticky_every"] == 20
+
+
+def test_sticky_policy_marks_each_bar_before_switching_at_open(note_mods):
+    _, _, note_run = note_mods
+
+    class LongThenFlat:
+        def eval(self):
+            return self
+
+        def act_live(self, _market, portfolio, hidden, **_):
+            if hidden is None:
+                return torch.tensor([[2]]), None, True
+            assert portfolio[0, 0, 0, 2].item() == pytest.approx(2 / 30)
+            return torch.tensor([[1]]), None, hidden
+
+    prices = torch.tensor([[100.0], [130.0], [143.0], [100.0]])
+    opens = torch.tensor([[100.0], [125.0], [132.0], [140.0]])
+    result = note_run.evaluate_walk(
+        LongThenFlat(), torch.zeros(4, 1, 1), prices, window=1, fee_rate=0.01,
+        slippage=0.0, max_slots=1, device="cpu", sticky_every=2, open_prices=opens,
+    )
+    expected = (130 / 125 - 0.01) * (143 / 130) * (140 / 143) * 0.99
+    assert result["final_equity"] == pytest.approx(expected, abs=1e-6)
+    assert result["n_trades"] == 2
+    assert result["active_bar_frac"] == pytest.approx(2 / 3)
 
 
 def test_env_reward_is_clipped(note_mods):

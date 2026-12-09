@@ -140,3 +140,71 @@ def test_env_charges_overnight_on_day_change():
         if term or trunc:
             break
     assert financing_paid > 0.0
+
+
+def test_next_open_trade_uses_only_completed_volume_and_marks_last_bar():
+    n = 12
+    price = np.full(n, 100.0)
+    volume = np.full(n, 1_000_000.0)
+    volume[0] = 0.0
+    env = SingleStockTradingEnv(
+        np.zeros((n, 2)), price, price, volume,
+        episode_length=None, randomize_start=False,
+    )
+    env.reset()
+    long = ACTION_TO_EXPOSURE.index(1.0)
+    _, _, _, _, first = env.step(long)
+    _, _, _, _, second = env.step(long)
+    assert first["n_orders"] == 0
+    assert second["n_orders"] == 1
+    for _ in range(n - 3):
+        _, _, terminated, truncated, info = env.step(long)
+    assert not terminated
+    assert truncated
+    assert info["t"] == n - 1
+
+
+def test_overnight_cost_debits_the_position_carried_into_the_open():
+    n = 12
+    price = np.full(n, 100.0)
+    env = SingleStockTradingEnv(
+        np.zeros((n, 2)), price, price, np.full(n, 1e9),
+        day_ids=np.r_[0, 0, np.full(n - 2, 3)],
+        overnight_short_rate=0.1, fee_rate=0.0, slippage=0.0,
+        episode_length=None, randomize_start=False,
+    )
+    short = ACTION_TO_EXPOSURE.index(-1.0)
+    flat = ACTION_TO_EXPOSURE.index(0.0)
+    env.reset()
+    env.step(short)
+    _, _, _, _, close_short = env.step(flat)
+    assert close_short["overnight_paid"] == pytest.approx(1_000_000 * 0.1 * 3 / 365)
+    assert close_short["weight"] == 0.0
+
+    env.reset()
+    env.step(flat)
+    _, _, _, _, open_short = env.step(short)
+    assert open_short["overnight_paid"] == 0.0
+    assert open_short["weight"] < 0.0
+
+
+def test_ohlcv_snapshot_keeps_aggregation_unchanged_after_bars_are_appended(monkeypatch, tmp_path):
+    import pandas as pd
+
+    from traider.rl import features
+
+    begin = pd.date_range("2025-01-03 10:00", periods=214, freq="10min")
+    price = 100.0 + np.arange(begin.size)
+    raw = pd.DataFrame({
+        "begin": begin, "open": price, "close": price, "high": price, "low": price,
+        "volume": np.ones(begin.size),
+    })
+    current = raw.iloc[:-1]
+    monkeypatch.setattr(features, "load_backup_ohlcv", lambda *args, **kwargs: current)
+    snapshot = features.load_ohlcv("SBER", tmp_path, interval_minutes=60)
+    current = raw
+    replay = features.load_ohlcv(
+        "SBER", tmp_path, interval_minutes=60, data_as_of=snapshot.attrs["data_as_of"],
+    )
+    pd.testing.assert_frame_equal(replay, snapshot)
+    assert features.load_ohlcv("SBER", tmp_path, interval_minutes=60).iloc[-1].close > replay.iloc[-1].close

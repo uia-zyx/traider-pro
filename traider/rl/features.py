@@ -93,6 +93,7 @@ def load_ohlcv(
     *,
     lookback_days: int = 900,
     interval_minutes: int = 60,
+    data_as_of: str | None = None,
 ) -> pd.DataFrame:
     """Load TQBR OHLCV and resample to the requested train bar size.
 
@@ -107,28 +108,46 @@ def load_ohlcv(
     raw = load_backup_ohlcv(ticker, data_dir, interval=base_iv)
     min_rows = 200 if base_iv == 10 else 80
     if raw is None or len(raw) < min_rows:
+        extra_days = 0
+        if data_as_of is not None:
+            cutoff = pd.Timestamp(data_as_of)
+            if cutoff.tz is None:
+                cutoff = cutoff.tz_localize("Europe/Moscow")
+            extra_days = max(0, (pd.Timestamp.now(tz=cutoff.tz) - cutoff).days + 1)
         raw = load_ticker_ohlcv(
             ticker,
             interval=base_iv,
-            lookback_days=int(lookback_days),
+            lookback_days=int(lookback_days) + extra_days,
             data_dir=data_dir,
         )
 
     df = raw.copy()
     df["begin"] = pd.to_datetime(df["begin"])
     df = df.sort_values("begin").drop_duplicates("begin")
+    if data_as_of is not None:
+        requested_end = pd.Timestamp(data_as_of)
+        tz = df["begin"].dt.tz
+        if requested_end.tz is None and tz is not None:
+            requested_end = requested_end.tz_localize("Europe/Moscow").tz_convert(tz)
+        elif requested_end.tz is not None and tz is None:
+            requested_end = requested_end.tz_convert("Europe/Moscow").tz_localize(None)
+        df = df.loc[df["begin"] <= requested_end]
+        if df.empty or df["begin"].iloc[-1] != requested_end:
+            raise RuntimeError(f"RL snapshot end {data_as_of} for {ticker} is unavailable")
     end = df["begin"].max()
     start = end - pd.Timedelta(days=int(lookback_days))
     df = df.loc[df["begin"] >= start].reset_index(drop=True)
 
     if minutes != base_iv:
         df = _resample_minutes(df, minutes)
-    return df.reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    df.attrs["data_as_of"] = end.isoformat()
+    return df
 
 
-def build_dataset(ohlcv: pd.DataFrame) -> pd.DataFrame:
+def build_dataset(ohlcv: pd.DataFrame, *, bar_minutes: int | None = None) -> pd.DataFrame:
     """Feature frame indexed by timestamp with FEATURE_COLS + prices."""
-    feat = build_features_v4(ohlcv)
+    feat = build_features_v4(ohlcv, bar_minutes=bar_minutes)
     src = ohlcv.copy()
     if "begin" in src.columns:
         src = src.set_index(pd.to_datetime(src["begin"]))
@@ -218,6 +237,7 @@ def prepare_rl_packs(
     holdout_months: int = 6,
     val_months: int = 3,
     use_alpha: bool = True,
+    data_as_of: str | None = None,
 ) -> dict[str, Any]:
     """Load data, optional alpha channel, return train/val/test packs."""
     ohlcv = load_ohlcv(
@@ -225,8 +245,9 @@ def prepare_rl_packs(
         data_dir,
         lookback_days=lookback_days,
         interval_minutes=interval_minutes,
+        data_as_of=data_as_of,
     )
-    frame = build_dataset(ohlcv)
+    frame = build_dataset(ohlcv, bar_minutes=interval_minutes)
     train_df, val_df, test_df = split_train_val_test(
         frame, holdout_months=holdout_months, val_months=val_months
     )
@@ -237,6 +258,7 @@ def prepare_rl_packs(
     packed = pack_arrays(frame, alpha_score=alpha)
     return {
         "frame": frame,
+        "data_as_of": ohlcv.attrs["data_as_of"],
         "train_df": train_df,
         "val_df": val_df,
         "test_df": test_df,

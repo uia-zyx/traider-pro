@@ -9,6 +9,7 @@ export const useJobsStore = defineStore("jobs", () => {
   const error = ref<string | null>(null)
   const lastResult = shallowRef<Record<string, unknown> | null>(null)
   let unsub: (() => void) | null = null
+  let checking = false
 
   const active = computed(() => jobs.value.find((j) => j.id === activeId.value) ?? null)
   const running = computed(
@@ -27,26 +28,40 @@ export const useJobsStore = defineStore("jobs", () => {
     logLines.value = []
     lastResult.value = null
     unsub = subscribeJobEvents(id, {
+      onOpen: () => {
+        // The server replays the log from the beginning on reconnect.
+        logLines.value = []
+      },
       onLog: (line) => {
         logLines.value = [...logLines.value.slice(-800), line]
       },
-      onStatus: (job) => {
-        jobs.value = [job, ...jobs.value.filter((j) => j.id !== job.id)]
-      },
-      onDone: async (job) => {
-        jobs.value = [job, ...jobs.value.filter((j) => j.id !== job.id)]
-        if (job.status === "completed") {
-          try {
-            lastResult.value = await api.jobResult(job.id)
-          } catch {
-            lastResult.value = null
-          }
-        }
-      },
+      onStatus: updateJob,
+      onDone: finishJob,
       onError: () => {
-        void refresh()
+        if (checking) return
+        checking = true
+        void api.getJob(id).then((job) => {
+          if (activeId.value !== id) return
+          if (job.status === "running" || job.status === "queued") updateJob(job)
+          else return finishJob(job)
+        }).catch(() => undefined).finally(() => { checking = false })
       },
     })
+  }
+
+  function updateJob(job: Job) {
+    jobs.value = [job, ...jobs.value.filter((j) => j.id !== job.id)]
+  }
+
+  async function finishJob(job: Job) {
+    updateJob(job)
+    if (activeId.value !== job.id) return
+    unsub?.()
+    unsub = null
+    if (job.status === "completed") {
+      const result = await api.jobResult(job.id).catch(() => null)
+      if (activeId.value === job.id) lastResult.value = result
+    }
   }
 
   /** After page reload: find queued/running job and re-attach SSE (replays job.log). */
@@ -67,10 +82,6 @@ export const useJobsStore = defineStore("jobs", () => {
     return null
   }
 
-  function setError(msg: string | null) {
-    error.value = msg
-  }
-
   async function start(type: JobType, config: Record<string, unknown>) {
     error.value = null
     try {
@@ -85,14 +96,15 @@ export const useJobsStore = defineStore("jobs", () => {
   }
 
   async function stop(id: string) {
-    const job = await api.stopJob(id)
-    jobs.value = [job, ...jobs.value.filter((j) => j.id !== job.id)]
-    return job
-  }
-
-  function clearLogs() {
-    logLines.value = []
-    lastResult.value = null
+    error.value = null
+    try {
+      const job = await api.stopJob(id)
+      updateJob(job)
+      return job
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : String(e)
+      return null
+    }
   }
 
   return {
@@ -108,7 +120,5 @@ export const useJobsStore = defineStore("jobs", () => {
     resume,
     start,
     stop,
-    clearLogs,
-    setError,
   }
 })

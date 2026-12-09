@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref } from "vue"
 import { RouterLink, RouterView, useRoute } from "vue-router"
-import { FlaskConical, Home, LineChart, Moon, Settings, Sun } from "lucide-vue-next"
+import { Activity, ChartNoAxesCombined, CandlestickChart, FlaskConical, Globe, Home, Layers, LineChart, List, Menu, Moon, Network, Settings, Sun, X } from "lucide-vue-next"
 import Button from "@/components/ui/Button.vue"
 import Badge from "@/components/ui/Badge.vue"
 import { useThemeStore } from "@/stores/theme"
@@ -14,13 +14,37 @@ const route = useRoute()
 const apiOk = ref<boolean | null>(null)
 const bcs = ref<{ connected: boolean; mode?: string; ws?: boolean } | null>(null)
 let pingTimer: number | undefined
+const menuOpen = ref(false)
 
-const links = [
-  { to: "/", label: "Стол", icon: Home },
-  { to: "/trade", label: "Торговля", icon: LineChart },
-  { to: "/lab", label: "Лаборатория", icon: FlaskConical },
-  { to: "/settings", label: "Настройки", icon: Settings },
-]
+const home = { to: "/", label: "Стол", icon: Home }
+const groups = [
+  {
+    label: "Торговля",
+    links: [
+      { to: "/trade", label: "Терминал", icon: LineChart },
+      { to: "/universe", label: "Списки акций", icon: List },
+    ],
+  },
+  {
+    label: "Исследования",
+    links: [
+      { to: "/lab", label: "Лаборатория", icon: FlaskConical },
+      { to: "/rl", label: "Обучение RL", icon: Network },
+      { to: "/compare", label: "Сравнение стратегий", icon: ChartNoAxesCombined },
+      { to: "/models", label: "Модели", icon: Layers },
+      { to: "/sim", label: "Симуляции", icon: Activity },
+    ],
+  },
+  {
+    label: "Данные и настройки",
+    links: [
+      { to: "/markets", label: "Рынки", icon: Globe },
+      { to: "/data", label: "Свечи MOEX", icon: CandlestickChart },
+      { to: "/settings", label: "Настройки", icon: Settings },
+    ],
+  },
+] as const
+const quickLinks = [home, groups[0]!.links[0], groups[1]!.links[0], groups[2]!.links[0]]
 
 const runningLabel = computed(() => {
   const j = jobs.running
@@ -29,6 +53,9 @@ const runningLabel = computed(() => {
     train_alpha: "Обучение",
     train_alpha_rank: "Обучение",
     train_rl: "Обучение RL",
+    train_rl_sweep: "Обучение RL",
+    nested_wf_rank: "Walk-forward",
+    policy_benchmark: "Сравнение стратегий",
     train_note_torch: "Обучение модели",
     backtest_alpha: "Бэктест",
     backtest_rl: "Бэктест RL",
@@ -69,6 +96,7 @@ onBeforeUnmount(() => {
 })
 
 function isActive(path: string) {
+  if (path === "/lab") return route.name === "lab"
   return path === "/" ? route.path === "/" : route.path.startsWith(path)
 }
 
@@ -90,22 +118,37 @@ function tabClass(path: string) {
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-col lg:grid lg:grid-cols-[180px_minmax(0,1fr)]">
-    <aside class="desk-rail hidden min-h-0 p-3 lg:flex lg:h-full lg:flex-col lg:gap-4">
-      <div class="px-1 pt-1">
+  <div class="relative flex h-full min-h-0 flex-col lg:grid lg:grid-cols-[188px_minmax(0,1fr)]" @keydown.esc="menuOpen = false">
+    <aside
+      id="app-menu"
+      class="desk-rail overflow-auto p-3 lg:static lg:flex lg:h-full lg:flex-col lg:gap-4"
+      :class="menuOpen ? 'absolute inset-x-0 bottom-14 top-12 z-30 bg-background shadow-xl' : 'hidden'"
+    >
+      <div class="hidden px-1 pt-1 lg:block">
         <p class="font-display text-lg font-semibold tracking-[0.04em] text-foreground">TRAIDER</p>
-        <p class="text-[11px] uppercase tracking-[0.22em] text-primary/80">desk · moex</p>
       </div>
-      <nav class="flex flex-1 flex-col gap-0.5">
-        <RouterLink v-for="l in links" :key="l.to" :to="l.to" :class="navClass(l.to)">
-          <component :is="l.icon" class="h-4 w-4 shrink-0 opacity-80" />
-          {{ l.label }}
+      <nav class="space-y-4" aria-label="Все разделы">
+        <RouterLink :to="home.to" :class="navClass(home.to)" @click="menuOpen = false">
+          <Home class="h-4 w-4" /> {{ home.label }}
         </RouterLink>
+        <div v-for="(group, i) in groups" :key="group.label" :aria-labelledby="`nav-group-${i}`" role="group">
+          <p :id="`nav-group-${i}`" class="mb-1 px-2.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+            {{ group.label }}
+          </p>
+          <RouterLink v-for="link in group.links" :key="link.to" :to="link.to" :class="navClass(link.to)" @click="menuOpen = false">
+            <component :is="link.icon" class="h-4 w-4 shrink-0 opacity-80" />
+            {{ link.label }}
+          </RouterLink>
+        </div>
       </nav>
     </aside>
 
     <div class="flex h-full min-h-0 min-w-0 flex-col">
       <header class="desk-header z-20 flex shrink-0 items-center gap-2 px-3 py-1.5">
+        <Button variant="ghost" size="icon" class="lg:hidden" aria-controls="app-menu" :aria-expanded="menuOpen" :aria-label="menuOpen ? 'Закрыть меню' : 'Открыть меню'" @click="menuOpen = !menuOpen">
+          <X v-if="menuOpen" class="h-5 w-5" />
+          <Menu v-else class="h-5 w-5" />
+        </Button>
         <div class="min-w-0 flex-1">
           <p class="truncate text-[13px] font-medium tracking-tight">{{ route.meta.title }}</p>
           <p v-if="route.meta.subtitle" class="truncate text-[11px] text-muted-foreground">
@@ -164,7 +207,7 @@ function tabClass(path: string) {
         class="desk-header flex shrink-0 border-t border-border pb-[env(safe-area-inset-bottom)] lg:hidden"
         aria-label="Основная навигация"
       >
-        <RouterLink v-for="l in links" :key="l.to" :to="l.to" :class="tabClass(l.to)">
+        <RouterLink v-for="l in quickLinks" :key="l.to" :to="l.to" :class="tabClass(l.to)" @click="menuOpen = false">
           <component :is="l.icon" class="h-5 w-5" />
           {{ l.label }}
         </RouterLink>

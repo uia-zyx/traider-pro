@@ -179,3 +179,38 @@ def test_live_auto_propose_no_crash(client: TestClient):
     )
     r = client.post("/api/live/auto/propose", json={"tickers": ["SBER"]})
     assert r.status_code in {200, 400, 404, 422}
+
+
+def test_model_metrics_only_use_matching_backtest(client: TestClient, tmp_path: Path):
+    logs = tmp_path / "sims"
+    for folder, model, sharpe in (
+        ("a", tmp_path / "ckpt" / "alpha_demo.joblib", 0.5),
+        ("b", tmp_path / "ckpt" / "unrelated.joblib", 9.0),
+    ):
+        out = logs / folder
+        out.mkdir(parents=True)
+        (out / "e2e_metrics.json").write_text(json.dumps({
+            "model_path": str(model), "sharpe": sharpe,
+        }), encoding="utf-8")
+    response = client.get("/api/models/by-id/metrics", params={"id": "alpha_demo.joblib"})
+    assert response.status_code == 200
+    assert response.json()["metrics"]["e2e"]["sharpe"] == 0.5
+
+
+def test_rl_portfolio_equity_follows_current_leaderboard(client: TestClient, tmp_path: Path):
+    rl = tmp_path / "ckpt" / "rl"
+    run = rl / "portfolio_001"
+    run.mkdir()
+    pd.DataFrame({"time": range(1000, 1151), "equity": list(range(151))}).to_parquet(
+        run / "equity.parquet"
+    )
+    leaderboard = rl / "leaderboard.json"
+    leaderboard.write_text(json.dumps({"portfolio": {"out_dir": str(run)}}), encoding="utf-8")
+    response = client.get("/api/models/rl/portfolio/equity?limit=100")
+    assert response.status_code == 200
+    series = response.json()
+    assert series["n"] == 100
+    assert series["time"][0] == 1000 and series["time"][-1] == 1150
+
+    leaderboard.write_text(json.dumps({"portfolio": {"out_dir": str(tmp_path)}}), encoding="utf-8")
+    assert client.get("/api/models/rl/portfolio/equity").status_code == 404

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createPinia, setActivePinia } from "pinia"
 import { useRlStore } from "./rl"
-import { AUTO_OPTIMUM } from "@/lib/trainWizard"
+import { api } from "@/lib/api"
 
 const startMock = vi.fn(async () => undefined)
 
@@ -25,7 +25,7 @@ vi.mock("@/lib/api", () => ({
       portfolio: { ret: 0.2, max_dd: -0.1 },
     })),
     listSims: vi.fn(async () => []),
-    simEquity: vi.fn(async () => ({ equity: [], time: [] })),
+    simEquity: vi.fn(async () => ({ equity: [], time: [], n: 0 })),
   },
 }))
 
@@ -33,8 +33,6 @@ vi.mock("@/stores/jobs", () => ({
   useJobsStore: () => ({
     running: null,
     start: startMock,
-    clearLogs: vi.fn(),
-    setError: vi.fn(),
     refresh: vi.fn(async () => undefined),
   }),
 }))
@@ -43,22 +41,23 @@ describe("useRlStore", () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     startMock.mockClear()
+    sessionStorage.clear()
   })
 
-  it("loads defaults matching auto optimum", async () => {
+  it("loads defaults supplied by the API", async () => {
     const rl = useRlStore()
     await rl.loadDefaults()
-    expect(rl.tickers).toEqual(["SBER", "LKOH", "GMKN"])
-    expect(rl.lookbackDays).toBe(AUTO_OPTIMUM.lookbackDays)
-    expect(rl.intervalMinutes).toBe(AUTO_OPTIMUM.intervalMinutes)
-    expect(rl.useAlpha).toBe(true)
+    expect(rl.settings.tickers).toEqual(["SBER", "LKOH", "GMKN"])
+    expect(rl.settings.lookbackDays).toBe(1200)
+    expect(rl.settings.intervalMinutes).toBe(30)
+    expect(rl.settings.useAlpha).toBe(true)
   })
 
   it("startSweep posts wizard config", async () => {
     const rl = useRlStore()
     await rl.loadDefaults()
-    rl.tickers = ["SBER"]
-    rl.perTicker = 5
+    rl.settings.tickers = ["SBER"]
+    rl.settings.perTicker = 5
     await rl.startSweep()
     expect(startMock).toHaveBeenCalledOnce()
     expect(startMock).toHaveBeenCalledWith(
@@ -72,11 +71,40 @@ describe("useRlStore", () => {
     )
   })
 
+  it("restores an empty selection and prevents an incomplete run", async () => {
+    sessionStorage.setItem("traider.lab.draft", JSON.stringify({ tickers: [], holdoutMonths: 5 }))
+    const rl = useRlStore()
+    await rl.init()
+    expect(rl.settings.tickers).toEqual([])
+    expect(rl.settings.holdoutMonths).toBe(5)
+    await rl.startSweep()
+    expect(startMock).not.toHaveBeenCalled()
+  })
+
+  it("keeps the equity from the latest selection when an older response arrives late", async () => {
+    const a = { run_id: "a", sim_dir: "logs/simulations/sim_a" }
+    const b = { run_id: "b", sim_dir: "logs/simulations/sim_b" }
+    const eq = { equity: [100, 200], time: [1, 2], n: 2 }
+    vi.mocked(api.rlLeaderboard).mockResolvedValueOnce({ models: [a, b], best: a })
+    let release!: () => void
+    const pending = new Promise<typeof eq>((resolve) => { release = () => resolve({ ...eq, equity: [100, 5] }) })
+    vi.mocked(api.simEquity).mockReturnValueOnce(pending).mockResolvedValueOnce(eq)
+    const rl = useRlStore()
+    await rl.loadBoard()
+    rl.select("b")
+    await Promise.resolve()
+    await Promise.resolve()
+    release()
+    await pending
+    expect(api.simEquity).toHaveBeenLastCalledWith("sim_b")
+    expect(rl.sleeveEquity.equity).toEqual(eq.equity)
+  })
+
   it("loads board and selects best", async () => {
     const rl = useRlStore()
     await rl.loadBoard()
     expect(rl.board).toHaveLength(1)
     expect(rl.selected).toBe("r1")
-    expect(rl.portfolioRet).toBe(0.2)
+    expect(rl.portfolio?.ret).toBe(0.2)
   })
 })

@@ -137,12 +137,17 @@ def simulate_auto(
         else:
             from traider.live.auto_leverage import pick_auto_leverage
 
-            sample = []
-            for t in tickers_ok:
-                sc = scores.get(t)
-                if sc is not None and len(sc):
-                    sample.append(float(np.nanmean(sc)))
-            lev_info = pick_auto_leverage(sample or [0.5], max_leverage=25.0)
+            common = frames[tickers_ok[0]].index
+            for ticker in tickers_ok[1:]:
+                common = common.intersection(frames[ticker].index)
+            if common.empty:
+                raise ValueError("нет общего первого бара для выбора плеча")
+            first = common.min()
+            sample = [
+                float(scores[ticker][frames[ticker].index.get_loc(first)])
+                for ticker in tickers_ok
+            ]
+            lev_info = pick_auto_leverage(sample, max_leverage=25.0)
             cfg["leverage"] = float(lev_info["leverage"])
             sim_meta = {**sim_meta, "leverage_info": lev_info}
 
@@ -150,7 +155,7 @@ def simulate_auto(
 
     sims_root = _sims_root()
     sims_root.mkdir(parents=True, exist_ok=True)
-    stamp = pd.Timestamp.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    stamp = pd.Timestamp.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
     run_id = f"auto_sim_{stamp}"
     out = sims_root / run_id
     out.mkdir(parents=True, exist_ok=True)
@@ -175,19 +180,7 @@ def simulate_auto(
             "tickers": tickers_ok,
             "n_tickers": len(tickers_ok),
             "initial_cash": float(initial_cash),
-            "engine": {
-                k: cfg.get(k)
-                for k in (
-                    "weight_mode",
-                    "topk_long",
-                    "topk_short",
-                    "rebalance_every",
-                    "use_meta_size",
-                    "leverage",
-                    "allow_short",
-                )
-                if k in cfg
-            },
+            "evaluation_scope": "user_selected_window",
             "created_at": pd.Timestamp.utcnow().isoformat(),
             **sim_meta,
         }

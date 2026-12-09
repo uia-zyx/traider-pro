@@ -129,8 +129,8 @@ class SimBroker(Broker):
         self._cash += net
         return net
 
-    def _fill_price(self, mid: float, *, side: str, i: int) -> float:
-        """Adverse mid + half-spread (+ slippage already baked into spreads default)."""
+    def fill_price(self, mid: float, *, side: Literal["buy", "sell"], i: int) -> float:
+        """Execution price after adverse slippage and half-spread."""
         half = 0.5 * float(self.spreads[i])
         slip = float(self.slippage)
         if side == "buy":
@@ -142,11 +142,9 @@ class SimBroker(Broker):
     ) -> float:
         if bar_volume is None or self.max_bar_participation <= 0.0:
             return float(qty)
-        vol = float(max(0.0, bar_volume))
-        if vol <= 0.0:
-            # Нет объёма в баре — разрешаем только микро-лот (или 0).
+        if not np.isfinite(bar_volume) or bar_volume <= 0.0:
             return 0.0
-        cap = vol * self.max_bar_participation
+        cap = bar_volume * self.max_bar_participation
         return float(min(qty, cap))
 
     def _margin_used(self, prices: np.ndarray) -> float:
@@ -186,7 +184,11 @@ class SimBroker(Broker):
             gross = float(np.abs(target).sum())
             if gross > self.max_gross > 0:
                 target = target * (self.max_gross / gross)
-        prices = np.clip(np.asarray(fill_prices, dtype=np.float64), 1e-8, None)
+        prices = np.asarray(fill_prices, dtype=np.float64)
+        if prices.shape != (self.n,) or not np.all(np.isfinite(prices) & (prices > 0)):
+            raise ValueError("fill_prices must contain one positive, finite price per asset")
+        if target.shape != (self.n,) or not np.all(np.isfinite(target)):
+            raise ValueError("target_weights must contain one finite weight per asset")
         vols = None
         if bar_volumes is not None:
             vols = np.asarray(bar_volumes, dtype=np.float64)
@@ -194,7 +196,7 @@ class SimBroker(Broker):
                 raise ValueError("bar_volumes length mismatch")
 
         eq = self.equity(prices)
-        target_value = target * eq
+        target_value = target * max(eq, 0.0)
         target_shares = target_value / prices
         # лотность (сохраняем знак для шортов)
         target_shares = np.sign(target_shares) * (
@@ -217,7 +219,7 @@ class SimBroker(Broker):
             if qty < self.lot_size * 0.5:
                 delta[i] = 0.0
                 continue
-            px = self._fill_price(float(prices[i]), side="sell", i=i)
+            px = self.fill_price(float(prices[i]), side="sell", i=i)
             trade = qty * px
             fee = trade * self.fee_rate
             self._cash += trade - fee
@@ -237,7 +239,7 @@ class SimBroker(Broker):
                 qty = np.floor(qty / self.lot_size) * self.lot_size
             if qty < self.lot_size * 0.5:
                 continue
-            px = self._fill_price(float(prices[i]), side="buy", i=i)
+            px = self.fill_price(float(prices[i]), side="buy", i=i)
             cost = qty * px
             fee = cost * self.fee_rate
             total = cost + fee

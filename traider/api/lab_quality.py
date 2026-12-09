@@ -1,9 +1,24 @@
 """Aggregate training-quality metrics for the Lab UI."""
 from __future__ import annotations
 
-import json
+import math
 from pathlib import Path
 from typing import Any
+
+from traider.api.job_results import read_job_json
+
+TARGET_SHARPE_MIN = 5.0
+TARGET_SHARPE_MAX = 10.0
+MIN_OOS_DAYS = 60
+MIN_OOS_TRADES = 20
+MIN_OOS_FOLDS = 3
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    return None
+
 
 
 def readiness_score(
@@ -37,7 +52,7 @@ def readiness_score(
         detail = "Walk-forward держит качество — можно копить paper."
     elif score >= 55:
         label = "рабочая"
-        detail = "Есть сигнал, но до целевого Sharpe ≥ 1 ещё есть зазор."
+        detail = "Есть сигнал на части проверенных периодов."
     elif score >= 35:
         label = "слабая"
         detail = "Модель учится, но преимущество нестабильно по месяцам."
@@ -62,9 +77,8 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
-    except Exception:
+        return read_job_json(path)
+    except (OSError, ValueError):
         return None
 
 
@@ -82,16 +96,13 @@ def load_lab_quality(
         logs / "nested_wf_rank" / "latest.json",
         logs / "nested_wf_rank" / "full_volscale.json",
         logs / "nested_wf_rank" / "full.json",
-        logs / "nested_wf_rank" / "blend_volscale_trend.json",
     ]
     wf = None
     wf_path = None
     for p in wf_candidates:
-        # blend file has different shape — skip as primary wf
-        if "blend" in p.name:
-            continue
-        wf = _load_json(p)
-        if wf and wf.get("n_folds"):
+        candidate = _load_json(p)
+        if candidate is not None:
+            wf = candidate
             wf_path = str(p)
             break
 
@@ -122,7 +133,7 @@ def load_lab_quality(
         if f.get("ret") is not None or f.get("sharpe") is not None
     ]
 
-    mean_sharpe = wf.get("mean_sharpe") if wf else None
+    mean_sharpe = _finite(wf.get("mean_sharpe")) if wf else None
     frac_positive = wf.get("frac_positive") if wf else None
     mean_ic = wf.get("mean_test_rank_ic") if wf else (meta or {}).get("cv_rank_ic_mean")
     n_folds = wf.get("n_folds") if wf else None
@@ -132,11 +143,21 @@ def load_lab_quality(
         if isinstance(blend_block, dict) and blend_block.get("mean_sharpe") is not None:
             blend_sharpe = float(blend_block["mean_sharpe"])
 
-    # Readiness tracks the deployable stack: blend when present, else pure alpha WF.
-    score_sharpe = blend_sharpe if blend_sharpe is not None else mean_sharpe
+    pooled_sharpe = _finite((wf or {}).get("pooled_oos_sharpe"))
+    oos_days = (wf or {}).get("n_oos_days")
+    oos_trades = (wf or {}).get("n_oos_trades")
+    valid_folds = (wf or {}).get("n_valid_folds")
+    target_status = "unverified"
+    if (
+        pooled_sharpe is not None
+        and (oos_days or 0) >= MIN_OOS_DAYS
+        and (oos_trades or 0) >= MIN_OOS_TRADES
+        and (valid_folds or 0) >= MIN_OOS_FOLDS
+    ):
+        target_status = "reached" if pooled_sharpe >= TARGET_SHARPE_MIN else "below"
 
     ready = readiness_score(
-        mean_sharpe=score_sharpe if score_sharpe is not None else None,
+        mean_sharpe=pooled_sharpe if pooled_sharpe is not None else mean_sharpe,
         frac_positive=frac_positive if frac_positive is not None else None,
         mean_ic=mean_ic if mean_ic is not None else None,
         n_folds=int(n_folds) if n_folds is not None else None,
@@ -149,6 +170,17 @@ def load_lab_quality(
         "readiness": ready,
         "summary": {
             "mean_sharpe": mean_sharpe,
+            "oos_sharpe": pooled_sharpe,
+            "trailing_year": (wf or {}).get("trailing_year"),
+            "oos_days": oos_days,
+            "oos_trades": oos_trades,
+            "oos_folds": valid_folds,
+            "target_sharpe_min": TARGET_SHARPE_MIN,
+            "target_sharpe_max": TARGET_SHARPE_MAX,
+            "target_status": target_status,
+            "target_min_days": MIN_OOS_DAYS,
+            "target_min_trades": MIN_OOS_TRADES,
+            "target_min_folds": MIN_OOS_FOLDS,
             "median_ret": wf.get("median_ret") if wf else None,
             "mean_ret": wf.get("mean_ret") if wf else None,
             "frac_positive": frac_positive,
@@ -161,7 +193,7 @@ def load_lab_quality(
             "blend_criterion": (blend or {}).get("criterion_sharpe_ge_1")
             if isinstance(blend, dict)
             else None,
-            "score_basis": "blend" if blend_sharpe is not None else "alpha_wf",
+            "score_basis": "alpha_oos" if pooled_sharpe is not None else "alpha_wf",
         },
         "charts": {
             "fold_tags": fold_tags,
@@ -171,6 +203,7 @@ def load_lab_quality(
             "cv_rank_ics": list((meta or {}).get("cv_rank_ics") or []),
         },
         "params": (wf or {}).get("params") or {},
+        "protocol": (wf or {}).get("protocol"),
         "board": [
             {
                 "id": f"fold-{f.get('fold')}",

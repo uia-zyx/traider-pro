@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
-from traider.alpha.cv import purged_kfold_indices, purged_kfold_time_indices
-from traider.alpha.panel_v4 import build_alpha_panel_v4
+from traider.alpha.cv import forward_label_folds, validation_metadata
+from traider.alpha.panel_v4 import build_alpha_panel_v4, partition_weights
 from traider.logutil import get_logger, set_run_context
 
 log = get_logger("traider.alpha.train_v2")
@@ -23,14 +24,22 @@ class AlphaV2Result:
     feat_cols: list[str]
 
 
-def _fit_lgbm_params(X, y, w, X_va, y_va, w_va, *, params: dict[str, Any] | None = None):
+def _fit_lgbm_params(X, y, w, *, params: dict[str, Any] | None = None):
     try:
         import lightgbm as lgb
+    except ImportError as e:
+        log.warning("lightgbm_fallback: %s", e)
+        from sklearn.ensemble import HistGradientBoostingClassifier
 
+        model = HistGradientBoostingClassifier(
+            max_depth=6, learning_rate=0.06, max_iter=250, min_samples_leaf=200, random_state=42
+        )
+        model.fit(X, y, sample_weight=w)
+        return model, "sklearn_hgb"
+    else:
         pos = max(float(y.mean()), 1e-6)
         spw = (1.0 - pos) / pos
         dtr = lgb.Dataset(X, label=y, weight=w)
-        dva = lgb.Dataset(X_va, label=y_va, weight=w_va, reference=dtr)
         p = {
             "objective": "binary",
             "metric": "auc",
@@ -52,27 +61,8 @@ def _fit_lgbm_params(X, y, w, X_va, y_va, w_va, *, params: dict[str, Any] | None
                     continue
                 p[k] = v
         rounds = int((params or {}).get("num_boost_round", 500))
-        model = lgb.train(
-            p,
-            dtr,
-            num_boost_round=rounds,
-            valid_sets=[dva],
-            callbacks=[lgb.early_stopping(max(20, rounds // 10)), lgb.log_evaluation(0)],
-        )
+        model = lgb.train(p, dtr, num_boost_round=rounds)
         return model, "lightgbm"
-    except Exception as e:
-        log.warning("lightgbm_fallback: %s", e)
-        from sklearn.ensemble import HistGradientBoostingClassifier
-
-        model = HistGradientBoostingClassifier(
-            max_depth=6, learning_rate=0.06, max_iter=250, min_samples_leaf=200, random_state=42
-        )
-        model.fit(X, y, sample_weight=w)
-        return model, "sklearn_hgb"
-
-
-def _fit_lgbm(X, y, w, X_va, y_va, w_va):
-    return _fit_lgbm_params(X, y, w, X_va, y_va, w_va, params=None)
 
 
 def _predict(model, backend: str, X: np.ndarray) -> np.ndarray:
@@ -95,18 +85,24 @@ def _clf_metrics(y: np.ndarray, p: np.ndarray) -> dict[str, float]:
     return out
 
 
-def _decile_net(y_ret: np.ndarray, p: np.ndarray, fee: float = 0.0006) -> dict[str, float]:
-    """Mean net return of top decile by score (long when taken)."""
-    if len(p) < 50:
-        return {"top_decile_net": 0.0, "bottom_decile_net": 0.0, "spread": 0.0}
-    order = np.argsort(p)
-    k = max(1, len(p) // 10)
-    top = y_ret[order[-k:]] - fee
-    bot = y_ret[order[:k]] - fee
+def _decile_net(y_ret: np.ndarray, p: np.ndarray, times: pd.DatetimeIndex, fee: float) -> dict[str, float]:
+    """Cross-sectional label-return proxy, using scores observable at each timestamp."""
+    data = pd.DataFrame({"score": p, "ret": y_ret}, index=times).dropna()
+    groups = data.groupby(level=0)["score"]
+    size = groups.transform("size")
+    k = (size // 10).clip(lower=1)
+    distinct = groups.transform("max") != groups.transform("min")
+    high = groups.rank(method="average", ascending=False) <= k
+    low = groups.rank(method="average") <= k
+    top = data.loc[high & distinct, "ret"].groupby(level=0).mean()
+    bottom = data.loc[low & distinct, "ret"].groupby(level=0).mean()
+    top_mean = float(top.mean()) if not top.empty else 0.0
+    bottom_mean = float(bottom.mean()) if not bottom.empty else 0.0
     return {
-        "top_decile_net": float(np.nanmean(top)),
-        "bottom_decile_net": float(np.nanmean(bot)),
-        "spread": float(np.nanmean(top) - np.nanmean(bot)),
+        "top_decile_net": top_mean - fee if not top.empty else 0.0,
+        "bottom_decile_net": bottom_mean - fee if not bottom.empty else 0.0,
+        "spread": top_mean - bottom_mean,
+        "n_top_decile_bars": len(top),
     }
 
 
@@ -126,9 +122,6 @@ def train_alpha_v2(
     lgbm_params: dict[str, Any] | None = None,
 ) -> AlphaV2Result:
     set_run_context(run_name, stage="alpha_v2")
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     pack = build_alpha_panel_v4(
         tickers,
         data_dir,
@@ -138,43 +131,55 @@ def train_alpha_v2(
         max_horizon=max_horizon,
         holdout_months=holdout_months,
     )
-    X, y, w, ret = pack["X"], pack["y"], pack["w"], pack["ret"]
+    return _fit_panel(
+        pack, Path(out_dir), n_splits=n_splits, run_name=run_name, fee_rt=fee_rt,
+        lgbm_params=lgbm_params,
+    )
+
+
+def _fit_panel(
+    pack: dict[str, Any],
+    out_dir: Path,
+    *,
+    n_splits: int,
+    run_name: str,
+    fee_rt: float,
+    lgbm_params: dict[str, Any] | None,
+) -> AlphaV2Result:
+    set_run_context(run_name, stage="alpha_v2")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    X, y, ret = pack["X"], pack["y"], pack["ret"]
     hold = np.asarray(pack["in_holdout"], dtype=bool)
     feat_cols = list(pack["feat_cols"])
 
-    train_idx = np.where(~hold)[0]
+    train_idx = np.flatnonzero(pack["in_train"])
     if len(train_idx) < 5000:
         raise RuntimeError("not enough non-holdout rows")
 
-    # Purged CV on non-holdout: embargo in unique timestamps (not panel rows).
-    panel_index = pack["panel"].index
-    train_times = np.asarray(panel_index[train_idx])
-    try:
-        folds = purged_kfold_time_indices(
-            train_times, n_splits=n_splits, embargo_bars=max_horizon
-        )
-    except ValueError:
-        folds = purged_kfold_indices(
-            len(train_idx), n_splits=n_splits, embargo=max_horizon
-        )
+    panel = pack["panel"]
+    times = pd.DatetimeIndex(panel.index)
+    label_end = pd.DatetimeIndex(panel["label_end"])
+    folds = forward_label_folds(times[train_idx], label_end[train_idx], n_splits=n_splits)
     oof = np.full(len(train_idx), np.nan)
     fold_metrics: list[dict[str, Any]] = []
-    last_model = None
-    backend = "lightgbm"
 
     for fi, (tr_rel, va_rel) in enumerate(folds):
         tr = train_idx[tr_rel]
         va = train_idx[va_rel]
         model, backend = _fit_lgbm_params(
-            X[tr], y[tr], w[tr], X[va], y[va], w[va], params=lgbm_params
+            X[tr], y[tr], partition_weights(panel, tr), params=lgbm_params
         )
         p = _predict(model, backend, X[va])
         oof[va_rel] = p
         m = _clf_metrics(y[va], p)
-        m.update(_decile_net(ret[va], p, fee=fee_rt))
-        m["fold"] = fi
+        m.update(_decile_net(ret[va], p, times[va], fee_rt))
+        m.update(
+            fold=fi,
+            validation_start=times[va].min().isoformat(),
+            validation_end=times[va].max().isoformat(),
+            train_label_end=label_end[tr].max().isoformat(),
+        )
         fold_metrics.append(m)
-        last_model = model
         log.info(
             "fold=%s auc=%.3f top_decile_net=%.4f",
             fi,
@@ -182,12 +187,8 @@ def train_alpha_v2(
             m["top_decile_net"],
         )
 
-    # Refit on all non-holdout
-    # Use last fold's hyperparams via full train/val split 80/20 time
-    cut = int(len(train_idx) * 0.8)
-    tr, va = train_idx[:cut], train_idx[cut:]
     model, backend = _fit_lgbm_params(
-        X[tr], y[tr], w[tr], X[va], y[va], w[va], params=lgbm_params
+        X[train_idx], y[train_idx], partition_weights(panel, train_idx), params=lgbm_params
     )
 
     # Calibrate on OOF
@@ -207,19 +208,20 @@ def train_alpha_v2(
             return p
         return np.asarray(calibrator.predict(p), dtype=np.float64)
 
-    p_va = _cal(_predict(model, backend, X[va]))
     metrics: dict[str, Any] = {
+        **validation_metadata(times[train_idx], label_end[train_idx], pack["holdout_cut"]),
         "cv_folds": fold_metrics,
         "cv_auc_mean": float(np.mean([m["auc"] for m in fold_metrics])),
         "cv_top_decile_net_mean": float(np.mean([m["top_decile_net"] for m in fold_metrics])),
-        "val": {**_clf_metrics(y[va], p_va), **_decile_net(ret[va], p_va, fee=fee_rt)},
+        "val": dict(fold_metrics[-1]),
         "backend": backend,
-        "feature_version": pack["meta"]["feature_version"],
-        "pt_atr": pt_atr,
-        "sl_atr": sl_atr,
-        "max_horizon": max_horizon,
-        "holdout_months": holdout_months,
-        "tickers": tickers,
+        **{
+            key: pack["meta"][key]
+            for key in ("feature_version", "pt_atr", "sl_atr", "max_horizon", "holdout_months")
+        },
+        "decile_metric": "same_bar_cross_sectional_label_return_proxy",
+        "roundtrip_fee": fee_rt,
+        "tickers": panel["ticker"].unique().tolist(),
         "n_features": len(feat_cols),
         "feat_cols": feat_cols,
     }
@@ -227,7 +229,7 @@ def train_alpha_v2(
         p_ho = _cal(_predict(model, backend, X[hold]))
         metrics["holdout"] = {
             **_clf_metrics(y[hold], p_ho),
-            **_decile_net(ret[hold], p_ho, fee=fee_rt),
+            **_decile_net(ret[hold], p_ho, times[hold], fee_rt),
         }
         log.info(
             "holdout auc=%.3f top_decile_net=%.4f",

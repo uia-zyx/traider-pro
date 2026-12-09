@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
@@ -34,6 +35,65 @@ def calmar(ann_ret: float, mdd: float) -> float:
     if mdd >= -1e-12:
         return 0.0
     return float(ann_ret / abs(mdd))
+
+
+def daily_equity_returns(
+    equity: np.ndarray,
+    day_ids: np.ndarray,
+    *,
+    initial_capital: float,
+) -> np.ndarray:
+    """Mark each observed trading day at its last bar, including the first day."""
+    eq = np.asarray(equity, dtype=np.float64)
+    days = np.asarray(day_ids, dtype=np.int64)
+    if eq.size != days.size or np.any(days[1:] < days[:-1]):
+        raise ValueError("equity and ordered trading days must be aligned")
+    if eq.size == 0:
+        return np.empty(0, dtype=np.float64)
+    closes = eq[np.r_[days[1:] != days[:-1], True]]
+    previous = np.r_[initial_capital, closes[:-1]]
+    return np.divide(
+        np.maximum(closes, 0.0), previous, out=np.ones_like(closes), where=previous > 0.0,
+    ) - 1.0
+
+
+def trailing_year_performance(
+    equity: np.ndarray,
+    day_ids: np.ndarray,
+    *,
+    initial_capital: float | None = None,
+) -> dict[str, Any] | None:
+    """Measure an observed calendar year of net equity without extrapolation."""
+    eq = np.asarray(equity, dtype=np.float64)
+    days = np.asarray(day_ids, dtype=np.int64)
+    if not eq.size or eq.size != days.size or not np.isfinite(eq).all() or np.any(days[1:] < days[:-1]):
+        return None
+    epoch = date(1970, 1, 1)
+    end = epoch + timedelta(days=int(days[-1]))
+    try:
+        start = end.replace(year=end.year - 1)
+    except ValueError:
+        start = end.replace(year=end.year - 1, day=28)
+    cutoff = (start - epoch).days
+    i = int(np.searchsorted(days, cutoff, side="left"))
+    if i == 0:
+        if days[0] > cutoff + 3 or initial_capital is None:
+            return None
+        capital = initial_capital
+    else:
+        if cutoff - days[i - 1] > 14:
+            return None
+        capital = float(eq[i - 1])
+    samples = np.unique(days[i:])
+    if capital <= 0 or samples.size < 200 or np.any(np.diff(np.r_[cutoff, samples]) > 14):
+        return None
+    return {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "n_days": int(samples.size),
+        "ret": float(eq[-1] / capital - 1.0),
+        "max_dd": max_drawdown(np.r_[capital, eq[i:]]),
+    }
 
 
 def top_days_profit_share(
@@ -107,41 +167,28 @@ def summarize_equity_path(
         }
 
     total_ret = float(eq[-1] / max(initial_capital, 1e-12) - 1.0)
-    mdd = max_drawdown(eq)
+    mdd = max_drawdown(np.r_[initial_capital, eq])
 
     # Daily returns from day_ids or unix-day bucketing
     if day_ids is None and times is not None:
         day_ids = (np.asarray(times, dtype=np.int64) // 86400).astype(np.int64)
-    day_rets: list[float] = []
-    if day_ids is not None and len(day_ids) == len(eq):
-        # last equity of each day
-        order = np.argsort(np.arange(len(eq)))  # already sequential
-        prev_eq = float(initial_capital)
-        cur_day = int(day_ids[0])
-        last_eq = float(eq[0])
-        for i in order:
-            d = int(day_ids[i])
-            if d != cur_day:
-                day_rets.append(last_eq / max(prev_eq, 1e-12) - 1.0)
-                prev_eq = last_eq
-                cur_day = d
-            last_eq = float(eq[i])
-        day_rets.append(last_eq / max(prev_eq, 1e-12) - 1.0)
+    if day_ids is not None:
+        dr = daily_equity_returns(eq, day_ids, initial_capital=initial_capital)
     else:
-        # bar-to-bar as fallback (not annualized as days)
-        day_rets = (eq[1:] / np.clip(eq[:-1], 1e-12, None) - 1.0).tolist()
+        # Undated legacy research paths supply daily observations.
+        dr = eq[1:] / np.clip(eq[:-1], 1e-12, None) - 1.0
 
-    dr = np.asarray(day_rets, dtype=np.float64)
     wins = dr[dr > 0]
     losses = dr[dr < 0]
     n_days = int(dr.size)
     # Annualize from calendar span if times available
     ann_ret = total_ret
-    if times is not None and len(times) >= 2:
+    if times is not None and n_days > 1:
         span_days = max(1.0, (float(times[-1]) - float(times[0])) / 86400.0)
         years = span_days / 365.25
         if years > 1e-6 and (1.0 + total_ret) > 0:
-            ann_ret = float((1.0 + total_ret) ** (1.0 / years) - 1.0)
+            log_growth = math.log1p(total_ret) / years
+            ann_ret = math.expm1(log_growth) if log_growth < 709.0 else float("inf")
     sharpe = sharpe_from_returns(dr, periods_per_year=252.0)
     return {
         "ret": total_ret,

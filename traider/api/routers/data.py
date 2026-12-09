@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 from traider.api.deps import data_dir
@@ -25,29 +26,32 @@ def _backup_root() -> Path:
 def _list_parquet_tickers(*, detail: bool = False) -> list[dict]:
     """Список локальных тикеров без чтения parquet (быстро).
 
-    detail=True — дополнительно rows/from/to (дорого, редко нужно).
+    Количество строк читается из метаданных. detail=True добавляет диапазон дат.
     """
     now = time.time()
     cached = _TICKERS_CACHE.get("rows") or []
     at = float(_TICKERS_CACHE.get("at") or 0.0)
-    if not detail and cached and now - at < _TICKERS_TTL_SEC:
+    root = _backup_root()
+    if not detail and cached and _TICKERS_CACHE.get("root") == root and now - at < _TICKERS_TTL_SEC:
         return list(cached)  # type: ignore[arg-type]
 
-    root = _backup_root()
     items: list[dict] = []
     if root.exists():
         for path in sorted(root.glob("*_10m.parquet")):
             ticker = path.name.replace("_10m.parquet", "").upper()
             meta: dict = {"ticker": ticker, "path": str(path), "source": "backup"}
+            try:
+                meta["rows"] = pq.read_metadata(path).num_rows
+            except (OSError, ValueError):
+                meta["rows"] = None
             if detail:
                 try:
                     df = pd.read_parquet(path, columns=["begin"])
                     begin = pd.to_datetime(df["begin"])
-                    meta["rows"] = int(len(df))
                     meta["from"] = str(begin.min())
                     meta["to"] = str(begin.max())
-                except Exception:
-                    meta["rows"] = None
+                except (OSError, ValueError, KeyError):
+                    pass
             items.append(meta)
     uploads = data_dir() / "uploads"
     if uploads.exists():
@@ -63,6 +67,7 @@ def _list_parquet_tickers(*, detail: bool = False) -> list[dict]:
             seen[it["ticker"]] = it
     rows = sorted(seen.values(), key=lambda x: x["ticker"])
     if not detail:
+        _TICKERS_CACHE["root"] = root
         _TICKERS_CACHE["at"] = now
         _TICKERS_CACHE["rows"] = rows
     return rows

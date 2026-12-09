@@ -8,9 +8,15 @@
   "per_ticker_models": 4,
   "lookback_days": 1200,
   "interval_minutes": 30,
-  "holdout_months": 6,
+  "holdout_months": 12,
   "val_months": 4,
   "use_alpha": true,
+  "execution": {
+    "fee_rate": 0.0003,
+    "slippage": 0.0001,
+    "overnight_borrow_rate": 0.2,
+    "overnight_short_rate": 0.1
+  },
   "out_dir": "checkpoints/rl",
   "timesteps_scale": 1.0,
   "n_envs": 8

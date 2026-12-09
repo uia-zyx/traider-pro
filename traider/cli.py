@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> int | None:
     p = argparse.ArgumentParser(
         prog="traider",
         description="Traider: MOEX alpha + single-ticker RL",
@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> None:
     bf_p.add_argument("--config", "-c", type=str, default="configs/alpha.json")
     bf_p.add_argument("--lookback-days", type=int, default=None)
 
-    alpha_p = sub.add_parser("train-alpha", help="Train LightGBM alpha (purged CV + holdout)")
+    alpha_p = sub.add_parser("train-alpha", help="Train LightGBM alpha (forward CV + holdout)")
     alpha_p.add_argument("--config", "-c", type=str, default="configs/alpha.json")
     alpha_p.add_argument("--out-dir", type=str, default=None)
     alpha_p.add_argument("--optuna", action="store_true")
@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     rank_p.add_argument("--config", "-c", type=str, default="configs/alpha.json")
     rank_p.add_argument("--out-dir", type=str, default=None)
-    rank_p.add_argument("--run-name", type=str, default="alpha_rank_v3_vol")
+    rank_p.add_argument("--run-name", type=str, default=None)
     rank_p.add_argument("--horizon", type=int, default=None)
     rank_p.add_argument("--lookback-days", type=int, default=None)
 
@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> None:
     wf_p.add_argument("--out", type=str, default="logs/nested_wf_rank/latest.json")
     wf_p.add_argument("--lookback-days", type=int, default=None)
     wf_p.add_argument("--max-folds", type=int, default=None)
-    wf_p.add_argument("--horizons", type=str, default="54")
+    wf_p.add_argument("--horizons", type=str, default=None)
 
     bt_p = sub.add_parser(
         "backtest-alpha",
@@ -77,6 +77,7 @@ def main(argv: list[str] | None = None) -> None:
     bt_p.add_argument("--default-discount", type=float, default=None)
     bt_p.add_argument("--margin-budget", type=float, default=None)
     bt_p.add_argument("--sweep", action="store_true")
+    bt_p.add_argument("--tune-months", type=int, default=3)
     bt_p.add_argument("--no-short", action="store_true")
 
     rl_train = sub.add_parser("train-rl", help="Train one single-ticker RL agent")
@@ -120,8 +121,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     cy.add_argument("--model", type=str, default=None)
     cy.add_argument("--out", type=str, default="logs/frontier_cycle")
+    cy.add_argument("--data-dir", type=str, default=None)
     cy.add_argument("--tickers", type=int, default=10)
     cy.add_argument("--max-trials", type=int, default=None)
+    cy.add_argument("--lookback-days", type=int, default=900)
+    cy.add_argument("--tune-months", type=int, default=3)
+    cy.add_argument("--holdout-months", type=int, default=3)
 
     args = p.parse_args(argv)
     data_dir = os.environ.get("DATA_DIR", "data")
@@ -163,18 +168,19 @@ def main(argv: list[str] | None = None) -> None:
         model = args.model or str(ckpt / "alpha" / "alpha_rank_v3_vol.joblib")
         res = run_cycle(
             model_path=model,
-            data_dir=data_dir,
+            data_dir=args.data_dir or data_dir,
             out_dir=args.out,
             n_tickers=int(args.tickers),
             max_trials=args.max_trials,
+            lookback_days=args.lookback_days,
+            tune_months=args.tune_months,
+            holdout_months=args.holdout_months,
         )
         print(json.dumps(res.get("champion"), ensure_ascii=False, indent=2))
         for i, t in enumerate(res.get("top20", [])[:12], 1):
-            print(
-                f"{i:2d}. {t['family']:18s} {t['signal']:8s} "
-                f"hold={t['hold_sharpe']:6.2f} tune={t['tune_sharpe']:6.2f} "
-                f"ret={t['hold_ret']:6.3f} {t['params']}"
-            )
+            sharpe = t["tune_sharpe"]
+            score = f"{sharpe:6.2f}" if sharpe is not None else "   n/a"
+            print(f"{i:2d}. {t['family']:18s} {t['signal']:8s} tune={score} {t['params']}")
         return
 
     if args.cmd == "api":
@@ -224,22 +230,25 @@ def main(argv: list[str] | None = None) -> None:
         raw = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
 
     def _tickers() -> list[str]:
-        tickers = list(raw.get("tickers") or [])
-        if raw.get("universe_from_screen", True) or not tickers:
-            uni_path = Path("configs/universe_liquid.json")
-            if uni_path.exists():
-                tickers = json.loads(uni_path.read_text(encoding="utf-8"))["tickers"]
-            else:
-                from traider.data.liquid_universe import build_and_save_universe
+        requested = raw.get("tickers") or []
+        if requested:
+            if not isinstance(requested, list) or any(
+                not isinstance(name, str) or not name.strip() for name in requested
+            ):
+                p.error("tickers must be a list of non-empty instrument symbols")
+            return list(dict.fromkeys(name.strip().upper() for name in requested))
+        uni_path = Path("configs/universe_liquid.json")
+        if uni_path.exists():
+            return json.loads(uni_path.read_text(encoding="utf-8"))["tickers"]
+        from traider.data.liquid_universe import build_and_save_universe
 
-                screened = build_and_save_universe(
-                    data_dir,
-                    uni_path,
-                    max_names=int(raw.get("max_names") or 40),
-                    min_median_volume=float(raw.get("min_median_volume") or 30_000),
-                )
-                tickers = screened["tickers"]
-        return tickers
+        screened = build_and_save_universe(
+            data_dir,
+            uni_path,
+            max_names=int(raw.get("max_names") or 40),
+            min_median_volume=float(raw.get("min_median_volume") or 30_000),
+        )
+        return screened["tickers"]
 
     if args.cmd == "build-features":
         from traider.alpha.panel_v4 import build_or_load_ticker_features
@@ -284,9 +293,9 @@ def main(argv: list[str] | None = None) -> None:
                 or 1500
             ),
             horizon=int(args.horizon or raw.get("horizon") or raw.get("max_horizon") or 54),
-            holdout_months=int(raw.get("holdout_months") or 6),
+            holdout_months=int(raw.get("holdout_months", 6)),
             n_splits=int(raw.get("n_splits") or 4),
-            run_name=str(args.run_name or raw.get("run_name") or "alpha_rank_v3_vol"),
+            run_name=str(args.run_name or raw.get("rank_run_name") or "alpha_rank_v3_vol"),
         )
         print(
             json.dumps(
@@ -303,11 +312,11 @@ def main(argv: list[str] | None = None) -> None:
 
         setup_logging()
         tickers = _tickers()
-        hs = tuple(
-            int(x)
-            for x in str(args.horizons or raw.get("horizons") or "54").split(",")
-            if str(x).strip()
-        )
+        horizon = int(raw.get("horizon") or raw.get("max_horizon") or 54)
+        raw_horizons = args.horizons or raw.get("horizons") or (horizon,)
+        if isinstance(raw_horizons, str):
+            raw_horizons = raw_horizons.split(",")
+        hs = tuple(int(value) for value in raw_horizons if str(value).strip())
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         result = run_nested_wf_rank(
@@ -319,9 +328,19 @@ def main(argv: list[str] | None = None) -> None:
                 or raw.get("moex_lookback_days")
                 or 1500
             ),
-            horizons=hs or (54,),
+            horizon=horizon,
+            horizons=hs or (horizon,),
             max_folds=args.max_folds if args.max_folds is not None else raw.get("max_folds"),
-            exclude_holdout_from=str(raw.get("exclude_holdout_from") or "2026-06-01"),
+            train_months=int(raw.get("train_months", 12)),
+            val_months=int(raw.get("val_months", 2)),
+            test_months=int(raw.get("test_months", 1)),
+            step_months=int(raw.get("step_months", raw.get("test_months", 1))),
+            exclude_holdout_from=raw.get("exclude_holdout_from"),
+            holdout_months=int(raw.get("holdout_months", 6)),
+            fee_rate=float(raw.get("fee_rate", 0.0003)),
+            slippage=float(raw.get("slippage", 0.0001)),
+            overnight_borrow_rate=float(raw.get("overnight_borrow_rate", 0.20)),
+            overnight_short_rate=float(raw.get("overnight_short_rate", 0.10)),
             vol_scale_labels=bool(raw.get("vol_scale_labels", True)),
             use_meta=bool(raw.get("use_meta", False)),
         )
@@ -335,8 +354,9 @@ def main(argv: list[str] | None = None) -> None:
                 json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
         summary = {k: result[k] for k in result if k != "folds"}
-        print(json.dumps({"ok": True, "out": str(out_path), **summary}, ensure_ascii=False, indent=2))
-        return
+        ok = bool(result["n_valid_folds"])
+        print(json.dumps({"ok": ok, "out": str(out_path), **summary}, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
 
     if args.cmd == "train-alpha":
         from traider.logutil import setup_logging
@@ -349,9 +369,9 @@ def main(argv: list[str] | None = None) -> None:
             pt_atr=float(raw.get("pt_atr") or 2.0),
             sl_atr=float(raw.get("sl_atr") or 1.0),
             max_horizon=int(raw.get("max_horizon") or 54),
-            holdout_months=int(raw.get("holdout_months") or 6),
+            holdout_months=int(raw.get("holdout_months", 6)),
             n_splits=int(raw.get("n_splits") or 5),
-            fee_rt=float(raw.get("fee_rt") or 0.0006),
+            fee_rt=float(raw.get("fee_rt", 0.0006)),
         )
         use_optuna = bool(args.optuna or raw.get("optuna"))
         if use_optuna:
@@ -419,6 +439,7 @@ def main(argv: list[str] | None = None) -> None:
                 "topk_long",
                 "topk_short",
                 "rebalance_every",
+                "rebalance_offset",
                 "max_w",
                 "allow_short",
                 "min_edge",
@@ -427,6 +448,15 @@ def main(argv: list[str] | None = None) -> None:
                 "equal_weight",
                 "ignore_regime",
                 "weight_eps",
+                "sticky",
+                "min_score",
+                "max_short_score",
+                "no_entry_before_hour",
+                "no_long_entry_before_hour",
+                "market_neutral",
+                "no_new_long_below_med",
+                "no_new_short_above_breadth",
+                "no_new_entry_above_rvol",
                 "margin_mode",
                 "margin_budget",
                 "default_discount",
@@ -435,6 +465,11 @@ def main(argv: list[str] | None = None) -> None:
                 "use_meta_size",
                 "meta_enter_th",
                 "min_cs_score_std",
+                "fee_rate",
+                "slippage",
+                "max_bar_participation",
+                "overnight_borrow_rate",
+                "overnight_short_rate",
             )
             if k in port_cfg
         }
@@ -447,9 +482,6 @@ def main(argv: list[str] | None = None) -> None:
             engine_kwargs["default_discount"] = float(args.default_discount)
         if args.margin_budget is not None:
             engine_kwargs["margin_budget"] = float(args.margin_budget)
-        # Prefer explicit tickers from portfolio/alpha config when provided
-        if raw.get("tickers"):
-            tickers = list(raw["tickers"])
         metrics = run_alpha_e2e_holdout(
             model,
             data_dir,
@@ -460,13 +492,14 @@ def main(argv: list[str] | None = None) -> None:
             holdout_months=int(
                 args.holdout_months
                 if args.holdout_months is not None
-                else (raw.get("holdout_months") or 6)
+                else raw.get("holdout_months", 6)
             ),
             out_dir=out_dir,
             allow_short=bool(engine_kwargs.get("allow_short", True)),
             leverage=float(lev),
-            engine_kwargs=None if args.sweep else {**engine_kwargs, "leverage": float(lev)},
+            engine_kwargs={**engine_kwargs, "leverage": float(lev)},
             sweep=bool(args.sweep),
+            tune_months=args.tune_months,
         )
         print(json.dumps({"ok": True, **metrics}, ensure_ascii=False, indent=2))
         return
@@ -481,7 +514,9 @@ def main(argv: list[str] | None = None) -> None:
             Path("configs/rl_sber.json").read_text(encoding="utf-8")
         )
         roster = {s.name: s for s in default_agent_roster(12)}
-        spec = roster.get(args.agent) or next(iter(roster.values()))
+        spec = roster.get(args.agent)
+        if spec is None:
+            p.error(f"unknown RL agent {args.agent!r} (available: {', '.join(roster)})")
         out = train_agent(
             spec,
             ticker=str(rl_cfg.get("ticker") or "SBER"),
@@ -489,7 +524,12 @@ def main(argv: list[str] | None = None) -> None:
             out_dir=args.out_dir or str(ckpt / "rl"),
             lookback_days=int(rl_cfg.get("lookback_days") or 900),
             interval_minutes=int(rl_cfg.get("interval_minutes") or 60),
-            holdout_months=int(rl_cfg.get("holdout_months") or 6),
+            holdout_months=int(rl_cfg.get("holdout_months", 6)),
+            val_months=int(rl_cfg.get("val_months", 3)),
+            n_envs=int(rl_cfg.get("n_envs", 2)),
+            use_alpha=bool(rl_cfg.get("use_alpha", True)),
+            select_checkpoint=bool(rl_cfg.get("select_checkpoint", True)),
+            execution=rl_cfg.get("execution"),
         )
         print(json.dumps({"ok": True, **out}, ensure_ascii=False, indent=2))
         return
@@ -510,7 +550,7 @@ def main(argv: list[str] | None = None) -> None:
             rl_cfg["timesteps_scale"] = float(args.timesteps_scale)
         out = run_sweep(rl_cfg)
         print(json.dumps(out, ensure_ascii=False, indent=2))
-        return
+        return 0 if out["ok"] else 1
 
     if args.cmd == "backtest-rl":
         from traider.logutil import setup_logging
@@ -526,10 +566,12 @@ def main(argv: list[str] | None = None) -> None:
             lookback_days=rl_cfg.get("lookback_days"),
             interval_minutes=rl_cfg.get("interval_minutes"),
             holdout_months=rl_cfg.get("holdout_months"),
+            val_months=rl_cfg.get("val_months"),
+            execution=rl_cfg.get("execution"),
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

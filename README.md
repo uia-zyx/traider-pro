@@ -1,39 +1,36 @@
-# traider
+# Traider Pro
 
-MOEX **alpha → portfolio** (LightGBM) + **single-ticker RL** (Gymnasium / SB3 / sb3-contrib).
+Платформа исследований и торговли на MOEX. LightGBM строит кросс-секционный сигнал, RL обучает политики по отдельным акциям, а портфельный симулятор учитывает исполнение и издержки. Отдельный экран «Рынки» показывает публичные свечи акций MOEX и спот-пары Binance и Kraken.
 
-## Flow
+## Интерфейс
 
-### Alpha (multi-ticker)
-1. `screen-universe` — liquid tickers  
-2. `build-features` — feature store v4  
-3. `train-alpha` — purged CV LightGBM + holdout report  
-4. `backtest-alpha` — holdout e2e (scores → weights → SimBroker → equity)
+| Раздел | Что доступно |
+| --- | --- |
+| Торговля | Терминал, автостратегии, виртуальный портфель и настройки подключения БКС |
+| Исследования | Скрининг, обучение Alpha и NoteTorch, отдельная лаборатория RL, каталог моделей и симуляции |
+| Данные и настройки | Графики MOEX, Binance и Kraken, история для MOEX, списки акций и настройки |
 
-### RL (one ticker, ≥10 agents)
-1. `train-rl-sweep` — QRDQN / DQN / PPO / RecurrentPPO roster on SBER  
-2. `backtest-rl` — holdout equity for a policy zip  
-3. UI `/rl` — one-tap train + leaderboard (no manual forms)
+В `/lab` мастер помогает выбрать тикеры, период и режим обучения. `/rl` показывает параметры sweep, журнал задачи, результаты валидации и отдельные результаты holdout для выбранных политик. `/markets` принимает биржевой символ, например `SBER`, `BTCUSDT` или `XBTUSD`. API рыночных данных не требует ключей и доступен только на чтение. При недоступности MOEX ISS экран может показать локальный архив с отметкой источника. Торговля и обучающие пайплайны в этом репозитории используют MOEX.
 
-## Configs
+## Обучение и оценка
 
-| File | Role |
-|------|------|
-| `configs/data.json` | data / universe knobs |
-| `configs/alpha.json` | alpha train |
-| `configs/portfolio.json` | e2e portfolio (incl. leverage) |
-| `configs/universe_liquid.json` | screened tickers |
-| `configs/rl_sber.json` | single-ticker RL sweep |
+- **Alpha.** `screen-universe` → `build-features` → `train-alpha-rank`. `nested-wf-rank` строит хронологическую оценку. Периоды меток учитываются при разделении данных, а Sharpe считается по объединённым дневным доходностям отложенных окон после издержек.
+- **RL.** `train-rl-sweep` сравнивает PPO, RecurrentPPO, QRDQN и DQN. Портфель и кандидаты выбираются на хронологической валидации. `backtest-rl` проверяет фиксированную политику. Настройки комиссий, проскальзывания и финансирования находятся в `execution` в профилях `configs/rl_*.json`.
+- **NoteTorch.** Модели и торговые пороги выбираются на отдельной валидации. Обучение из UI сохраняет кандидата и его отчёт в каталоге задачи.
+- **Сравнение торговых подходов.** Экран `/compare` запускает оценку из UI. Команда `python -m traider.research.policy_benchmark --data-dir data --as-of YYYY-MM-DD --out logs/policy_benchmark.json` сравнивает базовые и обучаемые стратегии на одинаковых датах и повторяет оценку с повышенными издержками.
 
-## Docker only
+Цель **Sharpe 5–10** относится к годовой метрике по дневным доходностям на данных вне обучения. Для статуса цели в Alpha Lab требуется минимум 60 торговых дней, 20 сделок и три непересекающихся окна. В карточках отдельно показаны доходность, просадка и объём доступной истории. Годовая цель — чистая доходность выше 500% при нулевой максимальной просадке. Она проверяется на полном наблюдаемом 12-месячном периоде. В Alpha и NoteTorch модель обучается на всём выбранном списке, для кросс-секционного обучения нужно минимум две акции. В RL можно выбрать одну или больше бумаг, модели обучаются по каждой отдельно.
+
+## Запуск
 
 ```bash
 docker build -t traider:latest .
 docker compose -f docker-compose.web.yml --profile build run --rm web-build
 docker compose -f docker-compose.web.yml up -d
-docker compose -f docker-compose.train.yml --profile rl run --rm train-rl-smoke
-docker compose -f docker-compose.train.yml --profile rl run --rm train-rl-sweep
 ```
 
-- UI: http://localhost:38417 — Live / Auto / **RL** / Pipeline / Sim / Models / Data / Admin  
-- API: http://localhost:29173/api/health
+- UI доступен на `http://localhost:38417`.
+- API доступен на `http://localhost:29173/api/health`.
+- Без Docker можно установить `pip install -e '.[alpha,api,rl,dev]'`, запустить API через `python -m uvicorn traider.api.app:app --port 29173` из корня и выполнить `npm ci` и `npm run dev` в `apps/web`.
+
+Конфигурации лежат в `configs/`. Готовые исторические данные и модели хранятся локально под `data/`, `checkpoints/` и `logs/`. [Документация проекта](docs/README.md) · [Результаты рыночной проверки](docs/reports/2026-12-09-trading-research.md)

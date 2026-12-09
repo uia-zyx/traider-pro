@@ -7,6 +7,20 @@ import torch.nn.functional as F
 from torch.distributions import Categorical
 
 
+def next_open_pnl(position, target, close, next_open, next_close, *, cost, slot_weight, borrow=0.0):
+    """Mark old positions at the next open before applying the new positions."""
+    old_gross = (position.abs().sum(dim=-1, keepdim=True) * slot_weight).clamp(min=1.0)
+    new_gross = (target.abs().sum(dim=-1, keepdim=True) * slot_weight).clamp(min=1.0)
+    old_weights = position * (slot_weight / old_gross)
+    new_weights = target * (slot_weight / new_gross)
+    gap = (old_weights * (next_open / close - 1.0)).sum(dim=-1)
+    gap -= old_weights.clamp(max=0.0).abs().sum(dim=-1) * borrow
+    intrabar = new_weights * (next_close / next_open - 1.0)
+    turnover = torch.abs(new_weights - old_weights)
+    net = (intrabar - turnover * cost).sum(dim=-1)
+    return (1.0 + gap).clamp(min=0.0) * (1.0 + net).clamp(min=0.0) - 1.0
+
+
 class MultiAssetTradingNet(nn.Module):
     def __init__(
         self,
@@ -132,9 +146,14 @@ class VectorizedMoexEnv:
         hold_bonus_coef: float = 0.15,
         loss_cut_atr: float = 0.012,
         vol_penalty_coef: float = 0.0,
+        *,
+        open_prices: torch.Tensor | None = None,
+        borrow_fractions: torch.Tensor | None = None,
     ):
         self.features = features
         self.prices = prices
+        self.open_prices = open_prices
+        self.borrow_fractions = borrow_fractions
         self.total_steps, self.num_assets, self.num_mkt_feat = features.shape
         self.device = features.device
         self.num_envs = num_envs
@@ -226,11 +245,15 @@ class VectorizedMoexEnv:
         target_pos = actions.float() - 1.0
         curr_p = self.prices[self.t]
         next_p = self.prices[self.t + 1]
+        next_open = curr_p if self.open_prices is None else self.open_prices[self.t + 1]
+        borrow = 0.0 if self.borrow_fractions is None else self.borrow_fractions[self.t + 1]
         step_ret = (next_p - curr_p) / (curr_p + 1e-8)
         turnover = torch.abs(target_pos - self.pos)
-        fees = turnover * self.total_cost * self.fee_scale
         slot_weight = 1.0 / self.max_slots
-        net_pnl_per_asset = (target_pos * step_ret - fees) * slot_weight
+        pnl_sum = next_open_pnl(
+            self.pos, target_pos, curr_p, next_open, next_p,
+            cost=self.total_cost * self.fee_scale, slot_weight=slot_weight, borrow=borrow,
+        )
         active_count = (target_pos != 0).float().sum(dim=1)
         over_slot_penalty = torch.clamp(active_count - self.max_slots, min=0.0) * 0.0005
         idle = (active_count == 0).float() * self.idle_penalty
@@ -245,7 +268,7 @@ class VectorizedMoexEnv:
 
         opened_new = (target_pos != 0) & (target_pos != self.pos)
         kept_pos = kept
-        self.entry_price = torch.where(opened_new, curr_p, self.entry_price)
+        self.entry_price = torch.where(opened_new, next_open, self.entry_price)
         self.time_in_pos = torch.where(
             opened_new,
             torch.ones_like(self.time_in_pos),
@@ -270,7 +293,6 @@ class VectorizedMoexEnv:
             torch.clamp(-unrealized_next - self.loss_cut_atr, min=0.0).sum(dim=1)
             * self.dd_penalty_coef
         )
-        pnl_sum = net_pnl_per_asset.sum(dim=1)
         self.equity = self.equity * (1.0 + pnl_sum)
         self.peak_eq = torch.maximum(self.peak_eq, self.equity)
         eq_dd = (self.equity - self.peak_eq) / (self.peak_eq + 1e-8)
@@ -306,7 +328,7 @@ class VectorizedMoexEnv:
         ) * 100.0
         # Keep PPO value targets stable (stage2 DD pens used to explode loss)
         reward = torch.clamp(reward, -8.0, 8.0)
-        done = self.step_count >= self.ep_len
+        done = (self.step_count >= self.ep_len) | (self.equity <= 0.0)
         if done.any():
             done_idx = done.nonzero(as_tuple=True)[0]
             max_start = self.total_steps - self.ep_len - 2

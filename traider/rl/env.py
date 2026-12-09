@@ -45,6 +45,7 @@ class SingleStockTradingEnv(gym.Env):
         overnight_borrow_rate: float = 0.0,
         overnight_short_rate: float = 0.0,
         bar_times: np.ndarray | None = None,
+        day_ids: np.ndarray | None = None,
         seed: int | None = None,
     ) -> None:
         super().__init__()
@@ -65,13 +66,11 @@ class SingleStockTradingEnv(gym.Env):
         self.episode_length = episode_length
         self.randomize_start = bool(randomize_start)
         self.weight_deadband = float(max(0.0, weight_deadband))
-        if bar_times is None:
-            self.bar_times = None
-        else:
-            bt = np.asarray(bar_times, dtype=np.int64).reshape(-1)
-            if bt.shape[0] != n:
-                raise ValueError("bar_times length mismatch")
-            self.bar_times = bt
+        if day_ids is None and bar_times is not None:
+            day_ids = np.asarray(bar_times, dtype=np.int64) // 86_400
+        self.day_ids = None if day_ids is None else np.asarray(day_ids, dtype=np.int64)
+        if self.day_ids is not None and self.day_ids.shape != (n,):
+            raise ValueError("day_ids length mismatch")
 
         self.feat_dim = int(self.features.shape[1])
         # features + one-hot(pos) + cash_frac + bars_in_pos + unrealized
@@ -100,7 +99,7 @@ class SingleStockTradingEnv(gym.Env):
         )
         self._rng = np.random.default_rng(seed)
         self._t = 0
-        self._end = n - 2
+        self._end = n - 1
         self._pos = FLAT_ACTION
         self._equity_prev = self.initial_cash
         self._entry_equity = self.initial_cash
@@ -139,9 +138,9 @@ class SingleStockTradingEnv(gym.Env):
             self._rng = np.random.default_rng(seed)
 
         options = options or {}
-        max_start = max(0, self.n_bars - 3)
+        max_start = max(0, self.n_bars - 2)
         if self.episode_length is not None:
-            max_start = max(0, self.n_bars - int(self.episode_length) - 2)
+            max_start = max(0, self.n_bars - int(self.episode_length) - 1)
 
         if "start" in options:
             start = int(options["start"])
@@ -152,9 +151,9 @@ class SingleStockTradingEnv(gym.Env):
 
         self._t = int(np.clip(start, 0, max_start))
         if self.episode_length is None:
-            self._end = self.n_bars - 2
+            self._end = self.n_bars - 1
         else:
-            self._end = min(self.n_bars - 2, self._t + int(self.episode_length))
+            self._end = min(self.n_bars - 1, self._t + int(self.episode_length))
 
         self.broker.reset(self.initial_cash)
         self._pos = FLAT_ACTION
@@ -166,9 +165,7 @@ class SingleStockTradingEnv(gym.Env):
         return self._observation(), {"t": self._t, "equity": self._equity_prev}
 
     def _unix_day(self, t: int) -> int | None:
-        if self.bar_times is None:
-            return None
-        return int(self.bar_times[int(np.clip(t, 0, self.n_bars - 1))] // 86_400)
+        return None if self.day_ids is None else int(self.day_ids[t])
 
     def step(
         self, action: int
@@ -180,14 +177,24 @@ class SingleStockTradingEnv(gym.Env):
         target_w = self._target_weight(action)
         fill_t = self._t + 1
         fill_px = self.open_px[fill_t : fill_t + 1]
-        bar_vol = self.volume[fill_t : fill_t + 1]
+        # Only the signal bar's completed volume is known at the next open.
+        bar_vol = self.volume[self._t : self._t + 1]
+
+        day_id = self._unix_day(fill_t)
+        overnight_paid = 0.0
+        if day_id is not None and self._day_id is not None and day_id > self._day_id:
+            overnight_paid = float(
+                self.broker.apply_overnight(self._mark(), days=float(day_id - self._day_id))
+            )
+        self._day_id = day_id
 
         # Rebalance only on action change (or large drift vs last target).
         # Scaling deadband with leverage avoids continuous re-leveraging churn.
         current_w = float(self.broker.weights(fill_px)[0])
         drift_tol = max(self.weight_deadband, 0.03 * self.leverage)
         should_trade = action != self._pos or abs(current_w - self._last_target) > drift_tol
-        if should_trade:
+        equity_at_open = self.broker.equity(fill_px)
+        if should_trade and equity_at_open > 0.0:
             result = self.broker.rebalance_to_weights(
                 np.array([target_w], dtype=np.float64),
                 fill_px,
@@ -202,18 +209,8 @@ class SingleStockTradingEnv(gym.Env):
             notional = 0.0
             n_orders = 0
 
-        overnight_paid = 0.0
-        day_id = self._unix_day(fill_t)
-        if day_id is not None and self._day_id is not None and day_id != self._day_id:
-            overnight_paid = float(
-                self.broker.apply_overnight(fill_px, days=float(day_id - self._day_id))
-            )
-            self._day_id = day_id
-        elif day_id is not None:
-            self._day_id = day_id
-
         self._t = fill_t
-        equity = float(self.broker.equity(self._mark()))
+        equity = max(0.0, float(self.broker.equity(self._mark()))) if equity_at_open > 0.0 else 0.0
         log_ret = float(np.log(max(equity, 1e-12) / max(self._equity_prev, 1e-12)))
         turnover = notional / max(self._equity_prev, 1e-8)
         # cost_penalty is a small extra on top of broker fees already in equity.
@@ -232,9 +229,8 @@ class SingleStockTradingEnv(gym.Env):
         self._equity_prev = equity
         self._pos = action
 
-        # Time-limit end of episode is truncation, not a terminal state.
-        terminated = False
-        truncated = self._t >= self._end
+        terminated = equity <= 0.0
+        truncated = not terminated and self._t >= self._end
         obs = self._observation()
         info = {
             "t": self._t,

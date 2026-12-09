@@ -71,3 +71,12 @@ describe("TickerPicker", () => {
     expect(wrapper.find('[data-testid="ticker-chip-NVTK"]').exists()).toBe(true)
   })
 })
+
+it("adds an arbitrary list including symbols outside the loaded catalog", async () => {
+  const wrapper = mountPicker(["SBER"])
+  await flushPromises()
+  const names = Array.from({ length: 41 }, (_, index) => `STOCK${index + 1}`)
+  await wrapper.get('[data-testid="ticker-paste"]').setValue(["SBER", ...names].join(", "))
+  await wrapper.get('[data-testid="ticker-paste"]').trigger("keydown.enter")
+  expect((wrapper.vm as unknown as { tickers: string[] }).tickers).toEqual(["SBER", ...names])
+})

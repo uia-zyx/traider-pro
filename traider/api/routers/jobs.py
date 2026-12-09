@@ -4,10 +4,11 @@ import asyncio
 import json
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from sse_starlette.sse import EventSourceResponse
 
 from traider.api.deps import get_job_manager
+from traider.api.job_results import read_job_json
 from traider.api.schemas import CreateJobRequest, JobOut
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
@@ -34,7 +35,7 @@ def create_job(body: CreateJobRequest) -> JobOut:
 
 
 @router.get("", response_model=list[JobOut])
-def list_jobs(limit: int = 50) -> list[JobOut]:
+def list_jobs(limit: int = Query(default=50, ge=1, le=500)) -> list[JobOut]:
     return [_out(j) for j in get_job_manager().list_jobs(limit=limit)]
 
 
@@ -61,16 +62,10 @@ def job_result(job_id: str) -> dict:
         raise HTTPException(status_code=404, detail="job not found")
     path = _job_dir(job_id) / "result.json"
     if not path.exists():
-        # also check e2e metrics path from config
-        job = mgr.get(job_id)
-        cfg = (job.config if job else {}) or {}
-        alt = Path(str(cfg.get("out_dir") or "logs/backtest_alpha_holdout")) / "e2e_metrics.json"
-        if alt.exists():
-            return json.loads(alt.read_text(encoding="utf-8"))
         raise HTTPException(status_code=404, detail="result not ready")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
+        return read_job_json(path)
+    except ValueError as e:
         raise HTTPException(status_code=500, detail=f"bad result.json: {e}") from e
 
 
@@ -87,15 +82,16 @@ async def job_events(job_id: str):
             job = mgr.get(job_id)
             if job is None:
                 break
-            if log_path.exists():
-                data = log_path.read_text(encoding="utf-8", errors="replace")
-                if len(data) > pos:
-                    chunk = data[pos:]
-                    pos = len(data)
-                    for line in chunk.splitlines():
+            if log_path.is_file():
+                with log_path.open(encoding="utf-8", errors="replace") as log:
+                    log.seek(pos)
+                    while line := log.readline():
+                        if not line.endswith("\n") and job.status in ("queued", "running"):
+                            break
+                        pos = log.tell()
                         yield {
                             "event": "log",
-                            "data": json.dumps({"line": line}, ensure_ascii=False),
+                            "data": json.dumps({"line": line.rstrip("\r\n")}, ensure_ascii=False),
                         }
             yield {
                 "event": "status",

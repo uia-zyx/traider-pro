@@ -17,6 +17,7 @@ FEATURE_NAMES = [
     "rv20",
     "mom12",
 ]
+FEATURE_WARMUP_BARS = 60
 
 
 def _load_ticker(path: Path) -> pd.DataFrame:
@@ -26,6 +27,8 @@ def _load_ticker(path: Path) -> pd.DataFrame:
         df["begin"] = pd.to_datetime(df["begin"])
         df = df.set_index("begin")
     df = df.sort_index()
+    if not isinstance(df.index, pd.DatetimeIndex) or df.index.has_duplicates or df.index.hasnans:
+        raise ValueError(f"{path.name}: expected unique timestamp index")
     need = ["open", "high", "low", "close", "volume"]
     for c in need:
         if c not in df.columns:
@@ -79,25 +82,54 @@ def _features_one(df: pd.DataFrame) -> pd.DataFrame:
     return out.replace([np.inf, -np.inf], np.nan)
 
 
+def normalize_panel(features: np.ndarray) -> np.ndarray:
+    """Scale each asset and feature using only preceding valid panel rows."""
+    out = np.zeros_like(features)
+    for i in range(features.shape[1]):
+        for j in range(features.shape[2]):
+            series = pd.Series(features[:, i, j])
+            past = series.expanding(min_periods=50)
+            mean = past.mean().shift(1)
+            std = past.std().shift(1).replace(0, np.nan)
+            z = ((series - mean) / std).to_numpy(np.float32)
+            out[:, i, j] = np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.clip(out, -5.0, 5.0)
+
+
 def build_panel(
     data_dir: Path,
     tickers: list[str],
 ) -> tuple[np.ndarray, np.ndarray, list[pd.Timestamp], list[str]]:
     """Return features (T,N,F), prices (T,N), index, tickers_ok."""
+    features, closes, _, times, available = build_execution_panel(data_dir, tickers)
+    return features, closes, times, available
+
+
+def build_execution_panel(
+    data_dir: Path,
+    tickers: list[str],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[pd.Timestamp], list[str]]:
+    """Align causal features and the open/close prices used by the simulator."""
+    if len(tickers) < 2:
+        raise ValueError("NoteTorch requires at least two tickers")
+    paths: dict[str, Path] = {}
+    missing: list[str] = []
     frames: dict[str, pd.DataFrame] = {}
     feats: dict[str, pd.DataFrame] = {}
     for t in tickers:
-        path = None
         for cand in (
             data_dir / f"{t}_10m.parquet",
             data_dir / "parquet" / f"{t}_10m.parquet",
             data_dir / "moex_universe_backup" / "parquet" / f"{t}_10m.parquet",
         ):
-            if cand.exists():
-                path = cand
+            if cand.is_file():
+                paths[t] = cand
                 break
-        if path is None:
-            raise FileNotFoundError(f"no 10m parquet for {t} under {data_dir}")
+        else:
+            missing.append(t)
+    if missing:
+        raise FileNotFoundError(f"missing 10m OHLCV for {', '.join(missing)} under {data_dir}")
+    for t, path in paths.items():
         raw = _load_ticker(path)
         frames[t] = raw
         feats[t] = _features_one(raw)
@@ -111,39 +143,27 @@ def build_panel(
     # Drop warm-up NaNs
     feat_mat = []
     price_mat = []
-    ok = []
+    open_mat = []
     for t in tickers:
         f = feats[t].reindex(idx)
         p = frames[t].reindex(idx)["close"]
-        if f.isna().mean().mean() > 0.3:
-            continue
         feat_mat.append(f.to_numpy(np.float32))
         price_mat.append(p.to_numpy(np.float64))
-        ok.append(t)
-    if len(ok) < 2:
-        raise RuntimeError("need ≥2 aligned tickers")
+        open_mat.append(frames[t].reindex(idx)["open"].to_numpy(np.float64))
     # (T, N, F)
     X = np.stack(feat_mat, axis=1)
     P = np.stack(price_mat, axis=1)
+    O = np.stack(open_mat, axis=1)
     # Drop rows with any NaN across assets/features
-    row_ok = np.isfinite(X).all(axis=(1, 2)) & np.isfinite(P).all(axis=1)
+    row_ok = (
+        np.isfinite(X).all(axis=(1, 2))
+        & (np.isfinite(P) & (P > 0) & np.isfinite(O) & (O > 0)).all(axis=1)
+    )
+    if np.count_nonzero(row_ok) <= FEATURE_WARMUP_BARS:
+        raise ValueError(f"not enough common 10m OHLCV bars for {', '.join(tickers)}")
     X = X[row_ok]
     P = P[row_ok]
     times = list(idx[row_ok])
-    # Causal per-feature z-score with expanding mean/std (no future leak)
-    T, N, F = X.shape
-    out = np.zeros_like(X)
-    for j in range(F):
-        for i in range(N):
-            series = X[:, i, j]
-            # expanding, shift by 1 so current bar not in stats
-            s = pd.Series(series)
-            mu = s.expanding(min_periods=50).mean().shift(1)
-            sd = s.expanding(min_periods=50).std().shift(1).replace(0, np.nan)
-            z = ((s - mu) / sd).to_numpy(np.float32)
-            out[:, i, j] = np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
-    # Clip
-    out = np.clip(out, -5.0, 5.0)
-    # Drop first 60 bars (stats warm-up)
-    warm = 60
-    return out[warm:], P[warm:], times[warm:], ok
+    out = normalize_panel(X)
+    warm = FEATURE_WARMUP_BARS
+    return out[warm:], P[warm:], O[row_ok][warm:], times[warm:], list(tickers)

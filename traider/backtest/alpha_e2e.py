@@ -1,9 +1,8 @@
-"""End-to-end: alpha model → portfolio engine → holdout equity + leverage MC."""
+"""End-to-end alpha evaluation with separate validation and final test windows."""
 from __future__ import annotations
 
 import json
 import os
-from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -11,11 +10,12 @@ import numpy as np
 import pandas as pd
 
 from traider.alpha.panel_v4 import build_or_load_ticker_features
+from traider.backtest.selection import validation_score
 from traider.data.holdout import holdout_cut_ts
+from traider.eval.metrics import trailing_year_performance
 from traider.features.v4 import add_cross_sectional_ranks
 from traider.logutil import get_logger, set_run_context
 from traider.portfolio.engine import PortfolioEngine, backtest_alpha_portfolio
-from traider.portfolio.leverage_mc import suggest_leverage
 
 log = get_logger("traider.backtest.alpha_e2e")
 
@@ -60,22 +60,32 @@ def _build_scored_panel(
     tickers: list[str],
     *,
     lookback_days: int,
+    bundle: dict[str, Any] | None = None,
+    require_all: bool = False,
 ) -> pd.DataFrame:
-    bundle = _load_bundle(model_path)
+    if bundle is None:
+        bundle = _load_bundle(model_path)
     feat_cols = list(bundle.get("feat_cols") or [])
     if not feat_cols:
         raise RuntimeError("model bundle missing feat_cols")
 
     chunks: list[pd.DataFrame] = []
-    for t in tickers:
+    missing: list[str] = []
+    for t in dict.fromkeys(tickers):
         try:
             df = build_or_load_ticker_features(t, data_dir, lookback_days=lookback_days)
         except Exception as e:
             log.warning("skip %s: %s", t, e)
+            missing.append(t)
+            continue
+        if df.empty:
+            missing.append(t)
             continue
         part = df.copy()
         part["ticker"] = t
         chunks.append(part)
+    if require_all and missing:
+        raise RuntimeError(f"missing features for selected tickers: {', '.join(missing)}")
     if len(chunks) < 2:
         raise RuntimeError("need >=2 tickers with features for e2e")
 
@@ -102,6 +112,17 @@ def _slice_panel(
     return out
 
 
+def _model_selection_boundary(bundle: dict[str, Any]) -> pd.Timestamp | None:
+    meta = bundle.get("meta") or {}
+    if meta.get("validation_protocol") != "expanding_label_end_v1" or not meta.get("train_label_end"):
+        return None
+    train_end = pd.Timestamp(meta["train_label_end"])
+    holdout_cut = meta.get("holdout_cut")
+    return max(pd.Timestamp(holdout_cut), train_end + pd.Timedelta(nanoseconds=1)) if holdout_cut else (
+        train_end + pd.Timedelta(nanoseconds=1)
+    )
+
+
 def run_alpha_e2e_holdout(
     model_path: str | Path,
     data_dir: str | Path,
@@ -119,53 +140,80 @@ def run_alpha_e2e_holdout(
     set_run_context("alpha_e2e", stage="holdout_backtest")
     data_dir = Path(data_dir)
     model_path = Path(model_path)
+    bundle = _load_bundle(model_path)
     panel = _build_scored_panel(
-        model_path, data_dir, tickers, lookback_days=lookback_days
+        model_path, data_dir, tickers, lookback_days=lookback_days, bundle=bundle,
+        require_all=True,
     )
-    cut = holdout_cut_ts(pd.DatetimeIndex(pd.to_datetime(panel.index)), holdout_months)
-    # Always write a unique run under logs/sims/ for the UI registry.
-    sims_root = Path(os.environ.get("LOG_DIR", "logs/traider")).parent / "sims"
-    sims_root.mkdir(parents=True, exist_ok=True)
-    stamp = pd.Timestamp.utcnow().strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"sim_{stamp}"
-    out = Path(out_dir) if out_dir else (sims_root / run_id)
-    out.mkdir(parents=True, exist_ok=True)
+    cut = holdout_cut_ts(pd.DatetimeIndex(panel.index), holdout_months)
+    if cut is None and holdout_months > 0:
+        raise RuntimeError("not enough market history for the requested portfolio holdout")
+    model_oos_from = _model_selection_boundary(bundle)
+    if cut is not None and model_oos_from is not None:
+        cut = max(cut, model_oos_from)
+        scope = "model_out_of_sample"
+    elif cut is not None:
+        scope = "unverified_legacy"
+    else:
+        scope = "full_history"
 
-    hold_panel = _slice_panel(panel, cut, None) if cut is not None else panel
+    hold_panel = _slice_panel(panel, cut, None)
     if hold_panel.empty:
-        raise RuntimeError("holdout panel empty")
-
-    if sweep:
-        # Tune on the months immediately before holdout; never on holdout.
-        if cut is None:
-            raise RuntimeError("sweep needs holdout_months > 0")
-        tune_start = (pd.Timestamp(cut) - pd.DateOffset(months=int(tune_months))).normalize()
-        tune_panel = _slice_panel(panel, tune_start, cut)
-        if len(tune_panel) < 500:
-            raise RuntimeError("tune window too small")
-        best_cfg = _sweep_configs(tune_panel, leverage=leverage, out=out)
-        cfg = dict(best_cfg)
-        lev = float(cfg.pop("leverage", leverage))
-        eng = PortfolioEngine(leverage=lev, weight_eps=0.05, **cfg)
-        frames, scores = _panel_to_frames(hold_panel)
-        metrics = backtest_alpha_portfolio(
-            frames, scores, tickers=list(frames.keys()), engine=eng, out_dir=out
-        )
-        metrics["sweep_cfg"] = {**cfg, "leverage": lev}
-        metrics["tune_window"] = {
-            "start": str(tune_start),
-            "end": str(cut),
-            "rows": int(len(tune_panel)),
-        }
-        return _finalize(metrics, out, model_path, cut, allow_short=eng.allow_short)
-
+        raise RuntimeError("holdout panel empty after applying model training boundary")
+    missing_holdout = sorted(set(tickers) - set(hold_panel["ticker"]))
+    if missing_holdout:
+        raise RuntimeError(f"selected tickers have no holdout data: {', '.join(missing_holdout)}")
     kw = dict(engine_kwargs or {})
     kw.setdefault("allow_short", allow_short)
     kw.setdefault("leverage", float(leverage))
+    tune_panel = None
+    if sweep:
+        if cut is None or model_oos_from is None:
+            raise RuntimeError("portfolio sweep requires a verified alpha model and separate holdout")
+        if tune_months < 1:
+            raise ValueError("tune_months must be positive")
+        tune_start = max(cut - pd.DateOffset(months=tune_months), model_oos_from)
+        tune_panel = _slice_panel(panel, tune_start, cut)
+        if tune_panel.empty or tune_panel.index.normalize().nunique() < 15:
+            raise RuntimeError(
+                "no separate out-of-sample tuning window; shorten the final holdout "
+                "or train with a longer reserved holdout"
+            )
+        missing_tune = sorted(set(tickers) - set(tune_panel["ticker"]))
+        if missing_tune:
+            raise RuntimeError(f"selected tickers have no tune data: {', '.join(missing_tune)}")
+
+    sims_root = Path(os.environ.get("LOG_DIR", "logs/traider")).parent / "sims"
+    stamp = pd.Timestamp.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
+    out = Path(out_dir) if out_dir else (sims_root / f"sim_{stamp}")
+    out.mkdir(parents=True, exist_ok=True)
+    tune_metrics: dict[str, Any] = {}
+    if tune_panel is not None:
+        kw = _sweep_configs(tune_panel, engine_kwargs=kw, out=out)
+        tune_metrics = {
+            "sweep_cfg": kw,
+            "tune_window": {"start": tune_start.isoformat(), "end_exclusive": cut.isoformat(),
+                            "rows": len(tune_panel)},
+        }
+
     eng = PortfolioEngine(**kw)
     frames, scores = _panel_to_frames(hold_panel)
+    if len(frames) < 2:
+        raise RuntimeError("holdout requires at least two tickers")
     metrics = backtest_alpha_portfolio(
-        frames, scores, tickers=list(frames.keys()), engine=eng, out_dir=out
+        frames, scores, tickers=list(frames), engine=eng, out_dir=out, reserve_exit_cost=True,
+        include_equity_path=True,
+    )
+    equity, times = np.asarray(metrics.pop("equity_path")), np.asarray(metrics.pop("equity_times"))
+    training_names = (bundle.get("meta") or {}).get("tickers") or []
+    metrics.update(
+        **tune_metrics,
+        evaluation_scope=scope,
+        model_oos_from=model_oos_from.isoformat() if model_oos_from is not None else None,
+        holdout_first_bar=pd.Timestamp(times[0], unit="s").isoformat(),
+        holdout_last_bar=pd.Timestamp(times[-1], unit="s").isoformat(),
+        universe_matches_training=bool(training_names) and set(training_names) == set(frames),
+        trailing_year=trailing_year_performance(equity, times // 86400, initial_capital=float(equity[0])),
     )
     return _finalize(metrics, out, model_path, cut, allow_short=eng.allow_short)
 
@@ -178,15 +226,7 @@ def _finalize(
     *,
     allow_short: bool,
 ) -> dict[str, Any]:
-    trade_rets: list[float] = []
     eq_path = out / "equity.parquet"
-    if eq_path.exists():
-        eq = pd.read_parquet(eq_path)["equity"].to_numpy(np.float64)
-        if len(eq) > 2:
-            trade_rets = (eq[1:] / eq[:-1] - 1.0).tolist()
-    lev = suggest_leverage(trade_rets)
-    metrics["leverage_mc"] = lev
-    metrics["suggested_leverage"] = lev.get("leverage")
     metrics["model_path"] = str(model_path)
     metrics["holdout_cut"] = str(cut) if cut is not None else None
     metrics["allow_short"] = allow_short
@@ -211,96 +251,55 @@ def _finalize(
             if (out / "trades.parquet").exists():
                 shutil.copy2(out / "trades.parquet", latest / "trades.parquet")
     log.info(
-        "e2e ret=%.3f sharpe=%.2f mdd=%.3f trades=%s lev=%.2f run=%s",
+        "e2e ret=%.3f sharpe=%.2f mdd=%.3f trades=%s scope=%s run=%s",
         metrics.get("ret", 0),
         metrics.get("sharpe", 0),
         metrics.get("max_dd", 0),
         metrics.get("n_trades", 0),
-        lev.get("leverage", 1),
+        metrics["evaluation_scope"],
         out.name,
     )
     return metrics
 
 
-def _score_cfg(m: dict[str, Any], *, target_ret: float = 0.70) -> float:
-    """Prefer configs that approach target_ret with controlled DD."""
-    sharpe = float(m.get("sharpe") or 0.0)
-    ret = float(m.get("ret") or 0.0)
-    mdd = float(m.get("max_dd") or 0.0)
-    trades = float(m.get("n_trades") or 0.0)
-    if mdd < -0.55:
-        return -999.0
-    # Heavy reward for getting near / above target; still value Sharpe.
-    gap = abs(ret - target_ret)
-    over = max(0.0, ret - target_ret)
-    return (
-        8.0 * ret
-        + 1.5 * sharpe
-        - 4.0 * gap
-        + 2.0 * over
-        + 0.5 * mdd  # mdd negative → penalty
-        - 0.00001 * trades
-    )
-
-
 def _sweep_configs(
-    tune_panel: pd.DataFrame, *, leverage: float, out: Path
+    tune_panel: pd.DataFrame, *, engine_kwargs: dict[str, Any], out: Path
 ) -> dict[str, Any]:
     frames, scores = _panel_to_frames(tune_panel)
-    tickers = list(frames.keys())
-    # Aggressive LS equal-weight book + leverage ladder (gross exposure).
-    grid = {
-        "enter_th": [0.40],
-        "exit_th": [0.35],
-        "topk_long": [1, 2],
-        "rebalance_every": [54],
-        "max_w": [2.0, 4.0],
-        "allow_short": [True],
-        "topk_short": [1, 2],
-        "min_edge": [0.0],
-        "rank_mode": [True],
-        "min_cs_pct": [0.70, 0.85],
-        "equal_weight": [True],
-        "ignore_regime": [True],
-        "leverage": [2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
-    }
-    keys = list(grid.keys())
-    rows: list[dict[str, Any]] = []
-    best_cfg: dict[str, Any] | None = None
-    best_score = -1e18
+    base = PortfolioEngine(**engine_kwargs)
+    candidates = []
+    for bars in (base.rebalance_every, 2 * base.rebalance_every):
+        for eps in dict.fromkeys((base.weight_eps, base.weight_eps / 2)):
+            config = {**engine_kwargs, "rebalance_every": bars, "weight_eps": eps}
+            candidates.append(config)
+            if base.weight_mode == "topk" and base.rank_mode:
+                candidates.append({**config, "min_cs_pct": min(0.99, base.min_cs_pct + 0.1)})
 
-    for vals in product(*(grid[k] for k in keys)):
-        cfg = dict(zip(keys, vals))
-        if cfg["exit_th"] >= cfg["enter_th"]:
-            continue
-        lev = float(cfg.pop("leverage"))
-        # Outer CLI leverage is unused when cfg carries its own.
-        _ = leverage
-        eng = PortfolioEngine(leverage=lev, weight_eps=0.05, **cfg)
+    rows = []
+    best_cfg = None
+    best_score = None
+    for cfg in candidates:
         try:
-            m = backtest_alpha_portfolio(frames, scores, tickers=tickers, engine=eng)
-        except Exception as e:
-            log.warning("sweep_skip %s: %s", cfg, e)
+            result = backtest_alpha_portfolio(
+                frames, scores, tickers=list(frames), engine=PortfolioEngine(**cfg),
+                reserve_exit_cost=True,
+            )
+        except ValueError as exc:
+            rows.append({"config": cfg, "error": str(exc)})
             continue
-        row = {
-            **cfg,
-            "leverage": lev,
-            "ret": m["ret"],
-            "sharpe": m["sharpe"],
-            "max_dd": m["max_dd"],
-            "n_trades": m["n_trades"],
-            "score": _score_cfg(m, target_ret=0.70),
-        }
-        rows.append(row)
-        if row["score"] > best_score:
-            best_score = row["score"]
-            best_cfg = {**cfg, "leverage": lev}
+        score = validation_score(result)
+        rows.append({
+            "config": cfg,
+            **{name: result[name] for name in ("ret", "sharpe", "max_dd", "n_trades", "n_days")},
+            "score": score,
+        })
+        if score is not None and (best_score is None or score > best_score):
+            best_score, best_cfg = score, cfg
 
-    rows.sort(key=lambda r: r["score"], reverse=True)
     (out / "sweep_tune_results.json").write_text(
-        json.dumps(rows[:40], ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     if best_cfg is None:
-        raise RuntimeError("sweep produced no configs")
-    log.info("tune_best score=%.3f cfg=%s top=%s", best_score, best_cfg, rows[:3])
+        raise RuntimeError("no portfolio candidate met the validation activity and drawdown criteria")
+    log.info("tune_best score=%.3f cfg=%s", best_score, best_cfg)
     return best_cfg
