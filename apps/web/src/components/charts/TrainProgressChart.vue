@@ -37,7 +37,7 @@ const lineColor = computed(() => (props.metric === "test" ? "#0d9488" : "#3b82f6
       :indicators="false"
     />
     <p v-else class="py-10 text-center text-xs text-muted-foreground">
-      Точки появятся по мере завершения агентов
+      Точки появятся после первых проверок
     </p>
   </div>
 </template>

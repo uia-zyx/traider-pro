@@ -7,7 +7,7 @@ export type TrainAgentPoint = {
   agent: string
   valRet: number | null
   testRet: number | null
-  kind: "agent" | "trend"
+  kind: "agent" | "trend" | "note"
 }
 
 export type ParsedJobLog = {
@@ -105,6 +105,19 @@ export function parseJobLogLine(line: string, agentIndex = 0): ParsedJobLog {
         testRet,
         kind: "trend",
       },
+    }
+  }
+
+  const noteValidation = msg.match(/^\s*(BC-val|\* stage[12][\w-]* best)\s+th=\S+\s+ret=(\S+)\s+sharpe=(\S+)/)
+  if (noteValidation) {
+    const [, checkpoint, ret, sharpe] = noteValidation
+    const label = checkpoint === "BC-val" ? "Имитация" : checkpoint?.includes("stage1") ? "PPO 1" : "PPO 2"
+    const valRet = num(ret)
+    return {
+      text: `${label} · валидация ${fmtPct(valRet)} · Sharpe ${sharpe}`,
+      level,
+      rawMsg: msg,
+      agentPoint: { index: agentIndex, runId: `${label}-${agentIndex}`, ticker: "", agent: label, valRet, testRet: null, kind: "note" },
     }
   }
 

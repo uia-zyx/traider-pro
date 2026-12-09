@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from "vue"
 import { ChevronLeft, ChevronRight, Play, Sparkles, RotateCcw, LineChart, RefreshCw } from "lucide-vue-next"
-import { RouterLink } from "vue-router"
+import { RouterLink, useRoute } from "vue-router"
 import Button from "@/components/ui/Button.vue"
 import Input from "@/components/ui/Input.vue"
 import Panel from "@/components/desk/Panel.vue"
 import Stat from "@/components/desk/Stat.vue"
 import YearTarget from "@/components/training/YearTarget.vue"
-import type { TrailingYear } from "@/lib/labQuality"
+import NoteTrainingReport from "@/components/training/NoteTrainingReport.vue"
 import JobStrip from "@/components/desk/JobStrip.vue"
 import DataTable from "@/components/desk/DataTable.vue"
 import Select from "@/components/ui/Select.vue"
@@ -29,6 +29,7 @@ import {
 import { useJobsStore } from "@/stores/jobs"
 import { useLabStore } from "@/stores/lab"
 
+const route = useRoute()
 const jobs = useJobsStore()
 const lab = useLabStore()
 
@@ -40,7 +41,7 @@ type LabAlgo = "alpha" | "note_torch"
 const NOTE_TORCH_5 = ["MTLR", "AFKS", "MAGN", "RUAL", "AFLT"] as const
 const labAlgo = ref<LabAlgo>("alpha")
 const algoOptions = [
-  { value: "note_torch", label: "NoteTorch · имитация и RL" },
+  { value: "note_torch", label: "Умная модель · NoteTorch" },
   { value: "alpha", label: "LightGBM · ранжирование" },
 ]
 
@@ -160,41 +161,8 @@ const canTrain = computed(() => lab.tickers.length >= 2 && (
     : validAlphaWindow.value
 ))
 
-type NoteResult = {
-  holdout?: { trailing_year?: TrailingYear | null; ret?: number; sharpe?: number; n_days?: number; max_dd?: number; n_trades?: number }
-  best_val?: { ret?: number; sharpe?: number; conf_thresh?: number; sticky_every?: number }
-  evaluation_protocol?: { sharpe_target?: [number, number]; policy_holdout_evaluations?: number }
-}
-const noteResult = shallowRef<NoteResult | null>(null)
-const noteTarget = computed(() => {
-  const target = noteResult.value?.evaluation_protocol?.sharpe_target
-  const score = noteResult.value?.holdout?.sharpe
-  if (!target || score == null || !Number.isFinite(score)) return null
-  const [min, max] = target
-  return `Цель Sharpe ${min}–${max} · ${score < min ? "Ниже цели" : score > max ? "Выше диапазона" : "В целевом диапазоне"}`
-})
-const noteResultError = ref("")
-const noteLoading = ref(false)
-const recentNote = computed(() => jobs.jobs.find((job) => job.type === "train_note_torch" && job.status === "completed")?.id)
-watch([labAlgo, recentNote], async ([algo, id], _, onCleanup) => {
-  let stale = false
-  onCleanup(() => { stale = true })
-  noteResult.value = null
-  noteResultError.value = ""
-  noteLoading.value = algo === "note_torch" && Boolean(id)
-  if (algo !== "note_torch" || !id) return
-  try {
-    const result = await api.jobResult(id)
-    if (!stale) noteResult.value = result as NoteResult
-  } catch (e) {
-    if (!stale) noteResultError.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    if (!stale) noteLoading.value = false
-  }
-}, { immediate: true })
-
 const trainSummary = computed(() => summarizeJobLogs(jobs.logLines))
-const trainPoints = computed(() => trainSummary.value.points)
+const trainPoints = computed(() => trainSummary.value.points.filter((point) => labAlgo.value === "note_torch" ? point.kind === "note" : point.kind !== "note"))
 
 const stepOk = computed(() =>
   step.value === 2 ? canTrain.value : canLeaveStep(step.value, {
@@ -305,6 +273,7 @@ async function runTraining(walkForwardOnly = false) {
   trainError.value = ""
   chartTab.value = "train"
   try {
+    await ensureTrainData()
     if (labAlgo.value === "note_torch") {
       await jobs.start("train_note_torch", {
         tickers: [...lab.tickers],
@@ -312,7 +281,6 @@ async function runTraining(walkForwardOnly = false) {
         experiment_dir: "experiments/study_note_torch_5",
       })
     } else {
-      await ensureTrainData()
       if (walkForwardOnly) await lab.startWalkForward()
       else await lab.startPipeline()
     }
@@ -402,7 +370,7 @@ onMounted(async () => {
   try {
     const s = sessionStorage.getItem("traider.lab.step")
     if (s) step.value = clampStep(Number(s))
-    const a = sessionStorage.getItem("traider.lab.algo")
+    const a = route.query.algo ?? sessionStorage.getItem("traider.lab.algo")
     if (a === "alpha" || a === "note_torch") labAlgo.value = a
   } catch {
     /* ignore */
@@ -619,7 +587,7 @@ watch(step, (s) => {
         >
           <template v-if="labAlgo === 'note_torch'">
             <p class="mb-3 text-[11px] text-muted-foreground">
-              Сначала NoteTorch обучается имитации базовой стратегии, затем уточняет политику методом RL.
+              NoteTorch обучается на выбранных акциях. Чекпоинт и частота сделок выбираются на валидации. После этого модель проходит проверку на отложенных данных.
             </p>
             <div class="mt-3 flex flex-wrap items-center gap-2">
               <Button
@@ -870,7 +838,7 @@ watch(step, (s) => {
           <div v-else-if="labAlgo === 'note_torch' || chartTab === 'train'" class="space-y-3">
             <div>
               <p class="mb-1 text-[10px] uppercase tracking-wide text-muted-foreground">
-                Живой лог · validation (если есть точки агентов) / прогресс job
+                Доходность на валидации · точки проверки чекпоинтов
               </p>
               <TrainProgressChart :points="trainPoints" metric="val" :height="170" />
             </div>
@@ -910,25 +878,7 @@ watch(step, (s) => {
           </div>
         </Panel>
 
-        <Panel v-if="labAlgo === 'note_torch'" title="Отложенный тест NoteTorch">
-          <template v-if="noteResult?.holdout">
-            <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <Stat label="Sharpe" :value="num(noteResult.holdout.sharpe)" :tone="tone(noteResult.holdout.sharpe)" />
-              <Stat label="Доходность" :value="pct(noteResult.holdout.ret)" :tone="tone(noteResult.holdout.ret)" />
-              <Stat label="Макс. просадка" :value="pct(noteResult.holdout.max_dd)" />
-              <Stat label="Сделок" :value="num(noteResult.holdout.n_trades, 0)" />
-            </div>
-            <p v-if="noteResult.evaluation_protocol" class="mt-3 text-xs text-muted-foreground">
-              {{ num(noteResult.holdout.n_days, 0) }} торговых дней · Sharpe валидации {{ num(noteResult.best_val?.sharpe) }}
-              · порог уверенности {{ num(noteResult.best_val?.conf_thresh) }} · проверка сигнала каждые {{ num(noteResult.best_val?.sticky_every, 0) }} баров
-            </p>
-            <p v-else class="mt-3 text-xs text-muted-foreground">Для этого отчёта протокол оценки не записан.</p>
-            <p v-if="noteTarget" class="mt-2 text-xs font-medium">{{ noteTarget }}</p>
-            <YearTarget :metrics="noteResult.holdout.trailing_year" />
-          </template>
-          <p v-else-if="noteResultError" class="text-xs text-destructive" role="alert">{{ noteResultError }}</p>
-          <p v-else class="text-sm text-muted-foreground">{{ noteLoading ? "Загружаем отчёт…" : "Завершённых прогонов пока нет." }}</p>
-        </Panel>
+        <NoteTrainingReport v-if="labAlgo === 'note_torch'" />
 
         <Panel v-if="labAlgo === 'alpha'" title="Тестовые месяцы WF" body-class="!p-0" data-testid="lab-board">
           <div class="max-h-[min(50vh,480px)] divide-y divide-border overflow-auto">

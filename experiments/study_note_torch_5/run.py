@@ -156,6 +156,8 @@ def evaluate_walk(
     day_ids: np.ndarray | None = None,
     short_borrow_rate: float = 0.0,
     report_trailing_year: bool = False,
+    equity_path: Path | None = None,
+    bar_times=None,
 ) -> dict:
     """Run the recurrent policy once per refresh and mark each intervening bar."""
     model.eval()
@@ -248,6 +250,18 @@ def evaluate_walk(
             trailing_year_performance(equity[1:], day_ids[window:], initial_capital=equity[0])
             if day_ids is not None else None
         )
+    if equity_path is not None:
+        import pandas as pd
+
+        if bar_times is None or len(bar_times) != T:
+            raise ValueError("one timestamp is required per NoteTorch evaluation bar")
+        closes = pd.DatetimeIndex(bar_times[window - 1:]) + pd.Timedelta(minutes=10)
+        if closes.tz is None:
+            closes = closes.tz_localize("Europe/Moscow")
+        seconds = closes.tz_convert("UTC").as_unit("s").asi8
+        temp_path = equity_path.with_suffix(".tmp.parquet")
+        pd.DataFrame({"time": seconds, "equity": equity}).to_parquet(temp_path, index=False)
+        temp_path.replace(equity_path)
     return m
 
 
@@ -389,6 +403,45 @@ def _momentum_labels(
     return torch.where(in_slots, labels, 1)
 
 
+def _net_edge_labels(
+    opens: torch.Tensor,
+    session_ids: np.ndarray,
+    *,
+    horizons: tuple[int, ...],
+    max_slots: int,
+    trade_cost: float,
+    short_borrow_rate: float,
+    min_net_edge: float,
+) -> torch.Tensor:
+    """Label decisions using forward realizations entirely within the training partition."""
+    limit = len(opens) - max(horizons) - 1
+    if limit <= 0:
+        raise ValueError("not enough training bars for the NoteTorch BC horizons")
+    entry = opens[1 : limit + 1]
+    longs = []
+    shorts = []
+    for bars in horizons:
+        gross = opens[1 + bars : limit + 1 + bars] / entry - 1
+        days = (session_ids[1 + bars : limit + 1 + bars] - session_ids[1 : limit + 1])
+        borrow = torch.as_tensor(
+            days.astype("timedelta64[D]").astype(float) * short_borrow_rate / 365,
+            device=opens.device, dtype=opens.dtype,
+        ).unsqueeze(1)
+        longs.append(gross - 2 * trade_cost)
+        shorts.append(-gross - 2 * trade_cost - borrow)
+
+    def edge(pnls: list[torch.Tensor]) -> torch.Tensor:
+        path = torch.stack(pnls)
+        return path.mean(dim=0) - 0.35 * path.std(dim=0, correction=0)
+
+    long_edge, short_edge = edge(longs), edge(shorts)
+    strength = torch.maximum(long_edge, short_edge)
+    slots = torch.topk(strength, k=min(max_slots, opens.size(1)), dim=1).indices
+    in_slots = torch.zeros_like(strength, dtype=torch.bool).scatter_(1, slots, True)
+    direction = torch.where(long_edge >= short_edge, 2, 0)
+    return torch.where(in_slots & (strength > min_net_edge), direction, 1)
+
+
 def bc_pretrain(
     model: MultiAssetTradingNet,
     features: torch.Tensor,
@@ -400,25 +453,34 @@ def bc_pretrain(
     epochs: int,
     batches: int,
     device: str,
+    labels: torch.Tensor | None = None,
+    sequence_steps: int = 1,
+    decision_stride: int = 1,
 ) -> float:
-    """Distill causal CS-momentum policy into the note network."""
+    """Warm start the policy using market windows and train-only targets."""
     del prices
     T, N, _ = features.shape
-    labels = _momentum_labels(features, mom_idx=mom_idx, max_slots=max_slots)
+    if labels is None:
+        labels = _momentum_labels(features, mom_idx=mom_idx, max_slots=max_slots)
     opt = torch.optim.Adam(model.parameters(), lr=3e-4)
     model.train()
     last = 0.0
-    lo, hi = window - 1, T - 1
+    lo, hi = window - 1 + (sequence_steps - 1) * decision_stride, min(T - 1, len(labels))
+    if lo >= hi:
+        raise ValueError("not enough training bars for the NoteTorch BC input sequence")
+    offsets = (
+        torch.arange(1 - sequence_steps, 1, device=device)[:, None] * decision_stride
+        + torch.arange(1 - window, 1, device=device)[None, :]
+    )
     for ep in range(epochs):
         losses = []
         for _ in range(batches):
             ts = torch.randint(lo, hi, (64,), device=device)
-            port = torch.zeros(64, 1, N, 4, device=device)
+            port = torch.zeros(64, sequence_steps, N, 4, device=device)
             y = labels[ts]
-            mkt_list = [features[t - window + 1 : t + 1].permute(1, 0, 2) for t in ts.tolist()]
-            mkt = torch.stack(mkt_list, dim=0).unsqueeze(1)
+            mkt = features[ts[:, None, None] + offsets].permute(0, 1, 3, 2, 4)
             logits, _v, _h = model(mkt, port, None)
-            loss = F.cross_entropy(logits.squeeze(1).reshape(-1, 3), y.reshape(-1))
+            loss = F.cross_entropy(logits[:, -1].reshape(-1, 3), y.reshape(-1))
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -478,13 +540,15 @@ def _run_ppo_stage(
     mkt, port = env.reset()
     hidden = None
 
+    # PPO replays the sampled policy under the same network mode, including dropout.
+    # Eval mode still allows gradients during the optimizer update below.
+    model.eval()
     for upd in range(1, updates + 1):
         warm_u = max(1, int(updates * fee_warm_frac))
         fee_scale = 0.25 + 0.75 * min(1.0, upd / warm_u)
         env.set_fee_scale(fee_scale)
         ent_coef = ent0 + (ent1 - ent0) * min(1.0, upd / max(1, updates))
 
-        model.train()
         buf_mkt, buf_port, buf_act, buf_logp, buf_rew, buf_val, buf_done = (
             [],
             [],
@@ -501,7 +565,7 @@ def _run_ppo_stage(
         )
         try:
             for _ in range(rollout_steps):
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
                     logits, value, new_hidden = model(mkt, port, hidden)
                 logits_f = logits.float()
                 value_f = value.float()
@@ -859,7 +923,27 @@ def train(cfg: dict) -> dict:
         flush=True,
     )
 
-    print("[1/4] BC pretrain (causal CS momentum teacher)", flush=True)
+    bc_target = str(cfg.get("bc_target") or "momentum")
+    bc_horizons: tuple[int, ...] = ()
+    labels = None
+    if bc_target == "net_edge":
+        requested_horizons = cfg.get("bc_horizons", (max(1, sticky // 2), sticky, 2 * sticky))
+        if not isinstance(requested_horizons, (list, tuple)) or not requested_horizons or any(
+            isinstance(h, bool) or not isinstance(h, int) or h < 1 for h in requested_horizons
+        ):
+            raise ValueError("bc_horizons must contain positive integers")
+        bc_horizons = tuple(sorted(set(requested_horizons)))
+        min_edge = float(cfg.get("bc_min_net_edge", 0.0004))
+        if not (0 <= min_edge <= 1):
+            raise ValueError("bc_min_net_edge must be between 0 and 1")
+        labels = _net_edge_labels(
+            opens_tr, train_days, horizons=bc_horizons, max_slots=max_slots,
+            trade_cost=fee_rate + slippage, short_borrow_rate=short_borrow_rate, min_net_edge=min_edge,
+        )
+    elif bc_target != "momentum":
+        raise ValueError("bc_target must be either net_edge or momentum")
+
+    print(f"[1/4] BC pretrain target={bc_target} horizons={bc_horizons}", flush=True)
     bc_pretrain(
         model,
         feats_tr,
@@ -870,6 +954,9 @@ def train(cfg: dict) -> dict:
         epochs=int(cfg.get("bc_epochs") or 12),
         batches=int(cfg.get("bc_batches") or 120),
         device=device,
+        labels=labels,
+        sequence_steps=3 if bc_target == "net_edge" else 1,
+        decision_stride=sticky,
     )
     _cuda_cleanup()
 
@@ -1090,6 +1177,7 @@ def train(cfg: dict) -> dict:
         max_slots=max_slots, device=device, conf_thresh=best_conf, sticky_every=best_sticky,
         open_prices=opens_ho, day_ids=holdout_days,
         short_borrow_rate=short_borrow_rate, report_trailing_year=True,
+        equity_path=art / "holdout_equity.parquet", bar_times=times[holdout_start:],
     )
     teacher_ho = evaluate_teacher_rule(
         feats_ho, prices_ho, mom_idx=mom_idx, max_slots=max_slots, window=W,
@@ -1144,7 +1232,9 @@ def train(cfg: dict) -> dict:
             "min_trades": MIN_TRADES,
         },
     }
-    acceptable = bool(_score_validation(best_val)[0] and _score_validation(holdout)[0])
+    validation_eligible = bool(_score_validation(best_val)[0])
+    holdout_eligible = bool(_score_validation(holdout)[0])
+    acceptable = validation_eligible and holdout_eligible
     ckpt = art / "note_rppo.pt"
     torch.save(
         {
@@ -1195,9 +1285,14 @@ def train(cfg: dict) -> dict:
         "best_conf": best_conf,
         "best_sticky": best_sticky,
         "selected_checkpoint": selected_checkpoint,
+        "bc_target": bc_target,
+        "bc_horizons": list(bc_horizons),
         "teacher_val": teacher_val,
         "teacher_holdout": teacher_ho,
         "holdout": holdout,
+        "holdout_equity_file": "holdout_equity.parquet",
+        "validation_eligible": validation_eligible,
+        "holdout_eligible": holdout_eligible,
         "acceptable": acceptable,
         "sharpe_target_reached": target_reached,
         "evaluation_protocol": protocol,
@@ -1245,6 +1340,10 @@ def main() -> int:
     u1 = result.get("updates_stage1")
     u2 = result.get("updates_stage2")
     diag = ", ".join(result.get("diagnosis") or []) or "—"
+    warm_start = "имитация стратегии моментума"
+    if result["bc_target"] == "net_edge":
+        horizons = ", ".join(str(horizon) for horizon in result["bc_horizons"])
+        warm_start = f"чистый результат сделки на горизонтах {horizons} баров обучающего периода"
     last_year = h.get("trailing_year")
     annual_row = (
         f"{last_year['ret']:.2%}, просадка {last_year['max_dd']:.2%}, "
@@ -1259,6 +1358,8 @@ def main() -> int:
 Исполнение на открытии следующего бара. Sharpe рассчитан по дневным доходностям с годовым множителем √252 и безрисковой ставкой 0.
 device `{result["device"]}` · stage1={u1} stage2={u2} · conf={result["best_conf"]} · sticky={result.get("best_sticky")}
 bars train/val/ho: {result["train_bars"]} / {result["val_bars"]} / {result["holdout_bars"]}
+Разметка для начального обучения: {warm_start}.
+Выбранный чекпоинт: `{result["selected_checkpoint"]}`.
 diagnosis: {diag}
 
 ## Валидация
@@ -1270,6 +1371,7 @@ diagnosis: {diag}
 | Max DD | {float(bv.get("max_dd") or 0):.2%} |
 | Trades | {bv.get("n_trades")} |
 | Торговые дни | {bv.get("n_days")} |
+| Пройдены фильтры валидации | {"да" if result["validation_eligible"] else "нет"} |
 
 ## Holdout
 

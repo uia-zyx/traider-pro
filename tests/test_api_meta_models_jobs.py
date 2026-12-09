@@ -214,3 +214,26 @@ def test_rl_portfolio_equity_follows_current_leaderboard(client: TestClient, tmp
 
     leaderboard.write_text(json.dumps({"portfolio": {"out_dir": str(tmp_path)}}), encoding="utf-8")
     assert client.get("/api/models/rl/portfolio/equity").status_code == 404
+
+
+def test_note_holdout_curve_is_scoped_to_completed_job(client: TestClient, tmp_path: Path):
+    from traider.api.deps import get_job_manager
+
+    manager = get_job_manager()
+    job = manager.create("train_note_torch", {})
+    output = tmp_path / "jobs" / job.id / "note_torch"
+    output.mkdir()
+    pd.DataFrame({"time": range(1000, 1151), "equity": [1.01] * 151}).to_parquet(
+        output / "holdout_equity.parquet"
+    )
+    endpoint = f"/api/jobs/{job.id}/holdout-equity?limit=100"
+    assert client.get(endpoint).status_code == 404
+
+    job.status = "completed"
+    result = client.get(endpoint).json()
+    assert result["n"] == 100
+    assert (result["time"][0], result["time"][-1]) == (1000, 1150)
+    assert max(result["equity"]) == pytest.approx(1.01)
+
+    job.type = "build_features"
+    assert client.get(endpoint).status_code == 404

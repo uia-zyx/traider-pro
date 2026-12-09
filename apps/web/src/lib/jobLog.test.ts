@@ -37,3 +37,10 @@ describe("jobLog", () => {
     expect(s.progress?.current).toBeGreaterThanOrEqual(1)
   })
 })
+
+it("plots only validation metrics when a NoteTorch checkpoint is found", () => {
+  const result = parseJobLogLine("  * stage2-safe best th=0.1 ret=0.0350 sharpe=1.28 dd=-0.04 tr=20")
+  expect(result.text).toContain("PPO 2 · валидация")
+  expect(result.agentPoint).toMatchObject({ kind: "note", valRet: 0.035, testRet: null })
+  expect(parseJobLogLine("holdout conf=0.1 ret=0.7 sharpe=10").agentPoint).toBeUndefined()
+})

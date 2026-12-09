@@ -192,3 +192,36 @@ test("mobile grouped menu reaches models, replays and providers", async ({ page 
   await menu.getByRole("link", { name: "Рынки" }).click()
   await expect(page).toHaveURL(/\/markets$/)
 })
+
+test("NoteTorch shows its own held-out report and saved equity", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("traider.lab.algo", "note_torch"))
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === "/api/jobs") {
+      return route.fulfill({ json: [{
+        id: "note1", type: "train_note_torch", status: "completed", created_at: "2026-12-09T12:00:00Z", config: {},
+      }] })
+    }
+    if (path === "/api/jobs/note1/result") {
+      return route.fulfill({ json: {
+        tickers: ["SBER", "LKOH"], selected_checkpoint: "behavior_cloning",
+        best_val: { sharpe: 1.5, conf_thresh: 0.18, sticky_every: 72 },
+        holdout: { sharpe: 0.8, ret: 0.02, max_dd: -0.07, n_days: 250, n_trades: 22 },
+        teacher_holdout: { sharpe: -0.6, ret: -0.05 },
+        holdout_equity_file: "holdout_equity.parquet",
+        evaluation_protocol: { sharpe_target: [5, 10] },
+      } })
+    }
+    if (path === "/api/jobs/note1/holdout-equity") {
+      return route.fulfill({ json: { time: [1733666400, 1733752800, 1733839200], equity: [1, 0.99, 1.02], n: 3 } })
+    }
+    if (["/api/data/tickers", "/api/models"].includes(path)) return route.fulfill({ json: [] })
+    return route.fulfill({ json: {} })
+  })
+  await page.goto("/lab")
+  await expect(page.getByText("Отложенный тест NoteTorch", { exact: true })).toBeVisible()
+  await expect(page.getByText("Капитал после издержек · старт 1,00", { exact: true })).toBeVisible()
+  await expect(page.getByText("Выбор на валидации · Имитационное обучение", { exact: false })).toBeVisible()
+  await expect(page.getByText("Базовая стратегия импульса на том же тесте", { exact: false })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Готовность", exact: true })).toHaveCount(0)
+})

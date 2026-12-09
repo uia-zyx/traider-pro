@@ -85,6 +85,25 @@ def test_note_calendar_holdout_measures_an_observed_year(note_mods):
     assert result["trailing_year"]["max_dd"] == 0.0
 
 
+def test_net_edge_labels_trade_next_open_and_keep_only_top_slot(note_mods):
+    _, _, note_run = note_mods
+    opens = torch.tensor([
+        [1000.0, 10.0, 1000.0],
+        [100.0, 100.0, 100.0],
+        [102.0, 97.0, 100.0001],
+        [104.0, 94.0, 100.0002],
+    ])
+    days = note_run._session_ids(pd.to_datetime(["2024-01-02", "2024-01-03", "2024-02-01", "2024-03-01"]))
+    args = {"horizons": (1, 2), "max_slots": 1, "trade_cost": 0.0012, "min_net_edge": 0.0004}
+    no_borrow = note_run._net_edge_labels(opens, days, short_borrow_rate=0.0, **args)
+    with_borrow = note_run._net_edge_labels(opens, days, short_borrow_rate=0.40, **args)
+    assert no_borrow.tolist() == [[1, 0, 1]]
+    assert with_borrow.tolist() == [[2, 1, 1]]
+    assert note_run._net_edge_labels(
+        torch.full_like(opens, 100.0), days, short_borrow_rate=0.0, **args,
+    ).tolist() == [[1, 1, 1]]
+
+
 def test_next_open_pnl_marks_existing_position_through_the_gap(note_mods):
     _, note_arch, _ = note_mods
     position = torch.tensor([0.0, 1.0])
@@ -150,6 +169,9 @@ def test_policy_settings_are_locked_before_holdout(note_mods, tmp_path, monkeypa
     assert holdout_calls == [(0.25, 54)]
     assert result["best_val"]["sharpe"] == 4.0
     assert result["holdout"]["sharpe"] == -5.0
+    assert result["validation_eligible"] is True
+    assert result["holdout_eligible"] is False
+    assert result["acceptable"] is False
 
 
 def test_evaluate_walk_sticky_runs_on_toy_panel(note_mods):
@@ -178,7 +200,7 @@ def test_evaluate_walk_sticky_runs_on_toy_panel(note_mods):
     assert m["sticky_every"] == 20
 
 
-def test_sticky_policy_marks_each_bar_before_switching_at_open(note_mods):
+def test_sticky_policy_marks_each_bar_before_switching_at_open(note_mods, tmp_path):
     _, _, note_run = note_mods
 
     class LongThenFlat:
@@ -193,14 +215,20 @@ def test_sticky_policy_marks_each_bar_before_switching_at_open(note_mods):
 
     prices = torch.tensor([[100.0], [130.0], [143.0], [100.0]])
     opens = torch.tensor([[100.0], [125.0], [132.0], [140.0]])
+    bar_times = pd.date_range("2024-06-03 10:00:00", periods=4, freq="10min")
+    equity_path = tmp_path / "holdout_equity.parquet"
     result = note_run.evaluate_walk(
         LongThenFlat(), torch.zeros(4, 1, 1), prices, window=1, fee_rate=0.01,
         slippage=0.0, max_slots=1, device="cpu", sticky_every=2, open_prices=opens,
+        equity_path=equity_path, bar_times=bar_times,
     )
     expected = (130 / 125 - 0.01) * (143 / 130) * (140 / 143) * 0.99
     assert result["final_equity"] == pytest.approx(expected, abs=1e-6)
     assert result["n_trades"] == 2
     assert result["active_bar_frac"] == pytest.approx(2 / 3)
+    path = pd.read_parquet(equity_path)
+    assert list(path["equity"].iloc[[0, -1]]) == pytest.approx([1.0, expected], abs=1e-6)
+    assert pd.to_datetime(path["time"], unit="s", utc=True).iloc[0].isoformat() == "2024-06-03T07:10:00+00:00"
 
 
 def test_env_reward_is_clipped(note_mods):

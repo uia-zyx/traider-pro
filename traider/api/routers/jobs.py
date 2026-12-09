@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from sse_starlette.sse import EventSourceResponse
 
 from traider.api.deps import get_job_manager
+from traider.api.equity import equity_series
 from traider.api.job_results import read_job_json
 from traider.api.schemas import CreateJobRequest, JobOut
 
@@ -67,6 +68,18 @@ def job_result(job_id: str) -> dict:
         return read_job_json(path)
     except ValueError as e:
         raise HTTPException(status_code=500, detail=f"bad result.json: {e}") from e
+
+
+@router.get("/{job_id}/holdout-equity")
+def job_holdout_equity(job_id: str, limit: int = Query(default=3000, ge=100, le=50_000)) -> dict:
+    job = get_job_manager().get(job_id)
+    if job is None or job.type != "train_note_torch" or job.status != "completed":
+        raise HTTPException(status_code=404, detail="holdout equity not found")
+    root = _job_dir(job_id).resolve()
+    path = (root / "note_torch" / "holdout_equity.parquet").resolve()
+    if not path.is_relative_to(root):
+        raise HTTPException(status_code=404, detail="holdout equity not found")
+    return equity_series(path, limit)
 
 
 @router.get("/{job_id}/events")
