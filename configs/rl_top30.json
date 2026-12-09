@@ -1,0 +1,17 @@
+{
+  "tickers": [
+    "SBER", "LKOH", "GMKN", "NVTK", "PLZL", "MTSS", "MOEX", "NLMK", "CHMF", "TATN",
+    "MAGN", "ALRS", "IRAO", "SIBN", "TATNP", "TRNFP", "PHOR", "MTLR", "AFLT", "AFKS",
+    "RUAL", "POSI", "OZON", "YDEX", "X5", "FLOT", "SMLT", "MDMG", "SGZH", "T"
+  ],
+  "n_models": 12,
+  "per_ticker_models": 4,
+  "lookback_days": 1200,
+  "interval_minutes": 30,
+  "holdout_months": 6,
+  "val_months": 4,
+  "use_alpha": true,
+  "out_dir": "checkpoints/rl",
+  "timesteps_scale": 1.0,
+  "n_envs": 8
+}

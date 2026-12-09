@@ -1,0 +1,231 @@
+/* Offline: no CDN fonts — curated system stacks */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /*
+    Dark is the default on :root.
+    Light MUST come after :root — otherwise data-theme="blue" loses to :root
+    (equal specificity, later rule wins).
+  */
+  :root,
+  [data-theme="dark"] {
+    --background: 210 16% 7%;
+    --foreground: 190 12% 92%;
+    --card: 210 14% 10%;
+    --card-foreground: 190 12% 92%;
+    --primary: 186 78% 48%;
+    --primary-foreground: 210 30% 6%;
+    --secondary: 210 12% 14%;
+    --secondary-foreground: 190 10% 88%;
+    --muted: 210 12% 12%;
+    --muted-foreground: 210 8% 58%;
+    --accent: 210 14% 15%;
+    --accent-foreground: 186 70% 70%;
+    --destructive: 0 70% 52%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 152 60% 42%;
+    --success-foreground: 0 0% 100%;
+    --warn: 38 92% 50%;
+    --warn-foreground: 0 0% 8%;
+    --border: 210 12% 18%;
+    --input: 210 12% 18%;
+    --ring: 186 78% 48%;
+    --radius: 0.5rem;
+    --panel: 210 14% 9.5%;
+    --panel-edge: 210 12% 18%;
+    --buy: 152 60% 44%;
+    --sell: 0 70% 54%;
+    --buy-soft: 152 40% 16%;
+    --sell-soft: 0 40% 16%;
+    --app-gradient: radial-gradient(1200px 600px at 10% -10%, hsl(186 40% 18% / 0.35), transparent 55%),
+      radial-gradient(900px 500px at 100% 0%, hsl(210 30% 16% / 0.4), transparent 50%),
+      linear-gradient(165deg, hsl(210 16% 9%), hsl(210 18% 5%) 55%, hsl(215 20% 6%));
+    --grid-line: 190 20% 70% / 0.05;
+    --panel-shadow: 0 0 0 1px hsl(210 12% 18% / 0.4);
+  }
+
+  /* Light / white desk — overrides :root when data-theme=blue|light */
+  html[data-theme="blue"],
+  html[data-theme="light"],
+  [data-theme="blue"],
+  [data-theme="light"] {
+    --background: 210 22% 96%;
+    --foreground: 215 28% 12%;
+    --card: 0 0% 100%;
+    --card-foreground: 215 28% 12%;
+    --primary: 199 78% 34%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 210 18% 92%;
+    --secondary-foreground: 215 24% 18%;
+    --muted: 210 16% 93%;
+    --muted-foreground: 215 12% 36%;
+    --accent: 199 42% 94%;
+    --accent-foreground: 199 78% 26%;
+    --destructive: 0 72% 46%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 152 58% 30%;
+    --success-foreground: 0 0% 100%;
+    --warn: 36 92% 40%;
+    --warn-foreground: 0 0% 8%;
+    --border: 214 18% 78%;
+    --input: 214 18% 78%;
+    --ring: 199 78% 34%;
+    --radius: 0.5rem;
+    --panel: 0 0% 100%;
+    --panel-edge: 214 18% 80%;
+    --buy: 152 62% 32%;
+    --sell: 0 72% 46%;
+    --buy-soft: 152 48% 92%;
+    --sell-soft: 0 70% 94%;
+    --app-gradient: linear-gradient(
+      160deg,
+      hsl(210 28% 98%) 0%,
+      hsl(205 22% 95%) 42%,
+      hsl(200 18% 93%) 100%
+    );
+    --grid-line: 214 24% 55% / 0.1;
+    --panel-shadow: 0 1px 2px hsl(215 30% 20% / 0.04), 0 8px 24px hsl(215 30% 20% / 0.06);
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #app {
+    height: 100%;
+    min-height: 100%;
+  }
+
+  body {
+    @apply text-foreground antialiased;
+    font-family: "Segoe UI Variable Display", "Segoe UI", "Bahnschrift", "Trebuchet MS", sans-serif;
+    background: var(--app-gradient);
+    background-attachment: fixed;
+    overflow: hidden;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    background-image:
+      linear-gradient(var(--grid-line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, black 20%, transparent 75%);
+  }
+
+  #app {
+    position: relative;
+    z-index: 1;
+  }
+
+  .font-mono,
+  .tabular,
+  code,
+  kbd,
+  pre,
+  .desk-num {
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .desk-panel {
+    @apply rounded-lg border bg-card text-card-foreground;
+    border-color: hsl(var(--panel-edge));
+    background: hsl(var(--panel));
+    box-shadow: var(--panel-shadow);
+  }
+
+  .desk-rail {
+    background: hsl(var(--panel));
+    border-right: 1px solid hsl(var(--panel-edge));
+  }
+
+  .desk-header {
+    background: hsl(var(--panel) / 0.92);
+    border-bottom: 1px solid hsl(var(--panel-edge));
+    backdrop-filter: blur(10px);
+  }
+
+  .desk-inset {
+    @apply rounded-md border;
+    border-color: hsl(var(--panel-edge));
+    background: hsl(var(--muted) / 0.55);
+  }
+
+  .desk-strip {
+    @apply flex flex-wrap items-stretch gap-px overflow-hidden rounded-lg border;
+    border-color: hsl(var(--panel-edge));
+    background: hsl(var(--panel-edge));
+    box-shadow: var(--panel-shadow);
+  }
+
+  .desk-strip > * {
+    background: hsl(var(--panel));
+  }
+
+  .desk-tab {
+    @apply rounded-md px-2.5 py-1.5 text-[11px] font-medium uppercase tracking-wide transition-colors;
+    color: hsl(var(--muted-foreground));
+  }
+  .desk-tab:hover {
+    background: hsl(var(--muted) / 0.7);
+    color: hsl(var(--foreground));
+  }
+  .desk-tab-active {
+    background: hsl(var(--primary) / 0.12);
+    color: hsl(var(--primary));
+  }
+
+  .desk-book-ask {
+    background: hsl(var(--sell-soft) / 0.55);
+  }
+  .desk-book-bid {
+    background: hsl(var(--buy-soft) / 0.55);
+  }
+
+  .buy {
+    color: hsl(var(--buy));
+  }
+  .sell {
+    color: hsl(var(--sell));
+  }
+  .bg-buy {
+    background: hsl(var(--buy));
+  }
+  .bg-sell {
+    background: hsl(var(--sell));
+  }
+
+  html[data-theme="blue"] .desk-rail,
+  html[data-theme="light"] .desk-rail,
+  [data-theme="blue"] .desk-rail,
+  [data-theme="light"] .desk-rail {
+    background: hsl(0 0% 100% / 0.92);
+  }
+  html[data-theme="blue"] .desk-header,
+  html[data-theme="light"] .desk-header,
+  [data-theme="blue"] .desk-header,
+  [data-theme="light"] .desk-header {
+    background: hsl(0 0% 100% / 0.88);
+  }
+  html[data-theme="blue"] input,
+  html[data-theme="light"] input,
+  html[data-theme="blue"] select,
+  html[data-theme="light"] select,
+  [data-theme="blue"] input,
+  [data-theme="light"] input,
+  [data-theme="blue"] select,
+  [data-theme="light"] select {
+    background: hsl(210 20% 98%);
+  }
+}

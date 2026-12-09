@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Traider</title>
+    <script>
+      (() => {
+        try {
+          const raw = localStorage.getItem("traider-theme")
+          const light = raw === "light" || raw === "blue"
+          const mode = light ? "light" : "dark"
+          document.documentElement.dataset.theme = mode
+          document.documentElement.classList.toggle("dark", mode === "dark")
+          document.documentElement.classList.toggle("light", mode === "light")
+          document.documentElement.style.colorScheme = mode
+        } catch (_) {}
+      })()
+    </script>
+  </head>
+  <body class="min-h-screen bg-background text-foreground antialiased">
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

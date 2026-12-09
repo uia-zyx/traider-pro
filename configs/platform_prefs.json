@@ -1,0 +1,21 @@
+{
+  "watch_tickers": ["SBER", "GAZP", "LKOH", "YDEX"],
+  "trade_tickers": [
+    "SBER",
+    "GAZP",
+    "LKOH",
+    "GMKN",
+    "ROSN",
+    "NVTK",
+    "MTSS",
+    "MAGN",
+    "ALRS",
+    "MOEX"
+  ],
+  "default_leverage": 1.0,
+  "virtual_cash": 1000000.0,
+  "default_signal": "alpha",
+  "sim_lookback_days": 180,
+  "order_qty_lots": 1,
+  "notes": ""
+}

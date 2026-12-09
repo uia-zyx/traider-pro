@@ -1,0 +1,39 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+llm.key
+*.key
+*.pem
+*.p12
+id_rsa
+id_ed25519
+secrets/
+**/credentials.json
+**/service-account*.json
+.venv/
+# Diploma / thesis — local only, never publish
+diploma/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+data/*
+!data/.gitkeep
+checkpoints/*
+!checkpoints/.gitkeep
+logs/*
+!logs/.gitkeep
+wheels/*
+!wheels/.gitkeep
+*.pt
+*.parquet
+*.tar
+*.tar.gz
+*.png
+.uv/
+# third_party clones are local; keep manifest only in git
+third_party/**
+!third_party/MANIFEST.md
+*.npy

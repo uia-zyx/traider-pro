@@ -1,0 +1,188 @@
+"""Aggregate training-quality metrics for the Lab UI."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+
+def readiness_score(
+    *,
+    mean_sharpe: float | None,
+    frac_positive: float | None,
+    mean_ic: float | None,
+    n_folds: int | None,
+) -> dict[str, Any]:
+    """0–100 score: how convincingly the model is trained (not peak ticker return)."""
+    sh = float(mean_sharpe) if mean_sharpe is not None else 0.0
+    fp = float(frac_positive) if frac_positive is not None else 0.0
+    ic = float(mean_ic) if mean_ic is not None else 0.0
+    nf = int(n_folds or 0)
+
+    # Sharpe: 0 at 0, 50 at 1.0, 70 at 1.5+, clamp
+    sharpe_pts = max(0.0, min(70.0, (sh / 1.0) * 50.0))
+    # Consistency of months
+    frac_pts = max(0.0, min(15.0, fp * 15.0))
+    # IC signal strength (0.04 → ~8, 0.08 → 15)
+    ic_pts = max(0.0, min(15.0, (ic / 0.08) * 15.0))
+    # Sample size: 15 folds → full 10 pts
+    fold_pts = max(0.0, min(10.0, (nf / 15.0) * 10.0))
+    # Over-allocate then clamp — sharpe dominates
+    total = sharpe_pts + frac_pts + ic_pts + fold_pts
+    # Renormalize roughly to 100 (max ~110)
+    score = int(round(max(0.0, min(100.0, total * (100.0 / 110.0)))))
+
+    if score >= 75:
+        label = "сильная"
+        detail = "Walk-forward держит качество — можно копить paper."
+    elif score >= 55:
+        label = "рабочая"
+        detail = "Есть сигнал, но до целевого Sharpe ≥ 1 ещё есть зазор."
+    elif score >= 35:
+        label = "слабая"
+        detail = "Модель учится, но преимущество нестабильно по месяцам."
+    else:
+        label = "сырая"
+        detail = "Мало доказательств edge — не поднимайте плечо."
+
+    return {
+        "score": score,
+        "label": label,
+        "detail": detail,
+        "parts": {
+            "sharpe_pts": round(sharpe_pts, 1),
+            "frac_pts": round(frac_pts, 1),
+            "ic_pts": round(ic_pts, 1),
+            "fold_pts": round(fold_pts, 1),
+        },
+    }
+
+
+def _load_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
+def load_lab_quality(
+    *,
+    log_root: Path | None = None,
+    checkpoint_dir: Path | None = None,
+) -> dict[str, Any]:
+    import os
+
+    logs = Path(log_root or Path(os.environ.get("LOG_DIR", "logs/traider")).parent)
+    ckpt = Path(checkpoint_dir or os.environ.get("CHECKPOINT_DIR", "checkpoints"))
+
+    wf_candidates = [
+        logs / "nested_wf_rank" / "latest.json",
+        logs / "nested_wf_rank" / "full_volscale.json",
+        logs / "nested_wf_rank" / "full.json",
+        logs / "nested_wf_rank" / "blend_volscale_trend.json",
+    ]
+    wf = None
+    wf_path = None
+    for p in wf_candidates:
+        # blend file has different shape — skip as primary wf
+        if "blend" in p.name:
+            continue
+        wf = _load_json(p)
+        if wf and wf.get("n_folds"):
+            wf_path = str(p)
+            break
+
+    blend = _load_json(logs / "nested_wf_rank" / "blend_volscale_trend.json")
+
+    meta = None
+    model_path = None
+    for name in ("alpha_rank_v3_vol.meta.json", "alpha_rank_v3.meta.json", "alpha_v2.meta.json"):
+        mp = ckpt / "alpha" / name
+        meta = _load_json(mp)
+        if meta:
+            model_path = str(mp).replace(".meta.json", ".joblib")
+            break
+
+    folds = list(wf.get("folds") or []) if wf else []
+    fold_ics = [
+        float(f["test_rank_ic"])
+        for f in folds
+        if f.get("test_rank_ic") is not None
+    ]
+    fold_sharpes = [
+        float(f["sharpe"]) for f in folds if f.get("sharpe") is not None
+    ]
+    fold_rets = [float(f["ret"]) for f in folds if f.get("ret") is not None]
+    fold_tags = [
+        str(f.get("test_start") or "")[:7]
+        for f in folds
+        if f.get("ret") is not None or f.get("sharpe") is not None
+    ]
+
+    mean_sharpe = wf.get("mean_sharpe") if wf else None
+    frac_positive = wf.get("frac_positive") if wf else None
+    mean_ic = wf.get("mean_test_rank_ic") if wf else (meta or {}).get("cv_rank_ic_mean")
+    n_folds = wf.get("n_folds") if wf else None
+    blend_sharpe = None
+    if isinstance(blend, dict):
+        blend_block = blend.get("blend")
+        if isinstance(blend_block, dict) and blend_block.get("mean_sharpe") is not None:
+            blend_sharpe = float(blend_block["mean_sharpe"])
+
+    # Readiness tracks the deployable stack: blend when present, else pure alpha WF.
+    score_sharpe = blend_sharpe if blend_sharpe is not None else mean_sharpe
+
+    ready = readiness_score(
+        mean_sharpe=score_sharpe if score_sharpe is not None else None,
+        frac_positive=frac_positive if frac_positive is not None else None,
+        mean_ic=mean_ic if mean_ic is not None else None,
+        n_folds=int(n_folds) if n_folds is not None else None,
+    )
+
+    return {
+        "architecture": "rank_alpha_z_sigma_blend",
+        "wf_path": wf_path,
+        "model_path": model_path,
+        "readiness": ready,
+        "summary": {
+            "mean_sharpe": mean_sharpe,
+            "median_ret": wf.get("median_ret") if wf else None,
+            "mean_ret": wf.get("mean_ret") if wf else None,
+            "frac_positive": frac_positive,
+            "mean_test_rank_ic": mean_ic,
+            "n_folds": n_folds,
+            "criterion_sharpe_ge_1": wf.get("criterion_sharpe_ge_1") if wf else False,
+            "cv_rank_ic_mean": (meta or {}).get("cv_rank_ic_mean"),
+            "holdout_rank_ic": (meta or {}).get("holdout_rank_ic"),
+            "blend_sharpe": blend_sharpe,
+            "blend_criterion": (blend or {}).get("criterion_sharpe_ge_1")
+            if isinstance(blend, dict)
+            else None,
+            "score_basis": "blend" if blend_sharpe is not None else "alpha_wf",
+        },
+        "charts": {
+            "fold_tags": fold_tags,
+            "fold_sharpes": fold_sharpes,
+            "fold_rets": fold_rets,
+            "fold_ics": fold_ics,
+            "cv_rank_ics": list((meta or {}).get("cv_rank_ics") or []),
+        },
+        "params": (wf or {}).get("params") or {},
+        "board": [
+            {
+                "id": f"fold-{f.get('fold')}",
+                "fold": f.get("fold"),
+                "period": f"{str(f.get('test_start') or '')[:10]} → {str(f.get('test_end') or '')[:10]}",
+                "ret": f.get("ret"),
+                "sharpe": f.get("sharpe"),
+                "max_dd": f.get("max_dd"),
+                "test_rank_ic": f.get("test_rank_ic"),
+                "n_trades": f.get("n_trades"),
+            }
+            for f in folds
+            if f.get("ret") is not None
+        ],
+    }

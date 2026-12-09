@@ -1,0 +1,7 @@
+{
+  "lookback_days": 900,
+  "universe_from_screen": true,
+  "max_names": 40,
+  "min_median_volume": 30000,
+  "feature_version": "v4_rel_cs"
+}

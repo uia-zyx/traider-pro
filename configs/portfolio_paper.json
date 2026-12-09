@@ -1,0 +1,21 @@
+{
+  "weight_mode": "z_sigma",
+  "leverage": 22.0,
+  "topk_long": 2,
+  "topk_short": 2,
+  "rebalance_every": 80,
+  "rebalance_offset": 68,
+  "use_meta_size": true,
+  "meta_enter_th": 0.75,
+  "min_score": 0.65,
+  "sticky": true,
+  "max_w": 0.55,
+  "allow_short": true,
+  "ignore_regime": true,
+  "rank_mode": true,
+  "weight_eps": 0.12,
+  "slippage": 0.0,
+  "fee_rate": 0.0003,
+  "signal": "alpha",
+  "note": "alpha-only defaults (paper portfolio knobs)"
+}

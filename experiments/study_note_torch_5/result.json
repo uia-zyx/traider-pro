@@ -1,0 +1,135 @@
+{
+  "device": "cuda",
+  "tickers": [
+    "MTLR",
+    "AFKS",
+    "MAGN",
+    "RUAL",
+    "AFLT"
+  ],
+  "n_tickers": 5,
+  "max_slots": 3,
+  "train_bars": 78857,
+  "val_bars": 8762,
+  "holdout_bars": 21905,
+  "val_cut": "2025-11-24 16:20:00",
+  "holdout_cut": "2026-03-15 16:50:00",
+  "updates_stage1": 56,
+  "updates_stage2": 36,
+  "best_val": {
+    "ret": 0.0967702678266027,
+    "sharpe": 0.8808991230611638,
+    "max_dd": -0.14809245092365483,
+    "n_bars": 5983,
+    "buy_hold_eq_ret": -0.15016183257102966,
+    "n_trades": 25,
+    "active_bar_frac": 1.0,
+    "final_equity": 1.0967702678266027,
+    "conf_thresh": 0.05,
+    "sticky_every": 162
+  },
+  "best_conf": 0.05,
+  "best_sticky": 162,
+  "teacher_val": {
+    "ret": -0.23124530309118374,
+    "sharpe": -2.347947717988279,
+    "max_dd": -0.2578907005267715,
+    "n_bars": 8745,
+    "buy_hold_eq_ret": 0.12650923430919647,
+    "n_trades": 185,
+    "active_bar_frac": 1.0,
+    "kind": "teacher_rule"
+  },
+  "teacher_holdout": {
+    "ret": 0.25365541019507565,
+    "sharpe": 0.6127917771982913,
+    "max_dd": -0.28227921469841283,
+    "n_bars": 21888,
+    "buy_hold_eq_ret": -0.42257991433143616,
+    "n_trades": 423,
+    "active_bar_frac": 1.0,
+    "kind": "teacher_rule"
+  },
+  "holdout": {
+    "ret": 0.36874872874052245,
+    "sharpe": 0.7534669584533648,
+    "max_dd": -0.38412711484524725,
+    "n_bars": 21888,
+    "buy_hold_eq_ret": -0.42257991433143616,
+    "n_trades": 121,
+    "active_bar_frac": 1.0,
+    "final_equity": 1.3687487287405224,
+    "conf_thresh": 0.05,
+    "sticky_every": 162
+  },
+  "holdout_best_alt_conf": {
+    "ret": 0.36874872874052245,
+    "sharpe": 0.7534669584533648,
+    "max_dd": -0.38412711484524725,
+    "n_bars": 21888,
+    "buy_hold_eq_ret": -0.42257991433143616,
+    "n_trades": 121,
+    "active_bar_frac": 1.0,
+    "final_equity": 1.3687487287405224,
+    "conf_thresh": 0.05,
+    "sticky_every": 162
+  },
+  "diagnosis": [
+    "deep_drawdown"
+  ],
+  "history_tail": [
+    {
+      "update": 29,
+      "loss": 0.9836457454495959,
+      "rew": -0.12923534214496613,
+      "stage": "stage2-safe"
+    },
+    {
+      "update": 30,
+      "loss": 0.6208913495971097,
+      "rew": -0.1792508214712143,
+      "stage": "stage2-safe"
+    },
+    {
+      "update": 31,
+      "loss": 1.2202637574325006,
+      "rew": -0.17692531645298004,
+      "stage": "stage2-safe"
+    },
+    {
+      "update": 32,
+      "loss": 12.704852965142992,
+      "rew": -0.25605309009552,
+      "stage": "stage2-safe"
+    },
+    {
+      "update": 33,
+      "loss": 0.6429577006234063,
+      "rew": -0.17200180888175964,
+      "stage": "stage2-safe"
+    },
+    {
+      "update": 34,
+      "loss": 2.8410231545567513,
+      "rew": -0.23255157470703125,
+      "stage": "stage2-safe"
+    },
+    {
+      "update": 35,
+      "loss": 1.1925815774334803,
+      "rew": -0.23026834428310394,
+      "stage": "stage2-safe"
+    },
+    {
+      "update": 36,
+      "loss": 14.524682097964817,
+      "rew": -0.32933375239372253,
+      "stage": "stage2-safe"
+    }
+  ],
+  "ckpt": "note_rppo.pt",
+  "fee_rate": 0.0004,
+  "slippage": 0.0008,
+  "trained_at": "2026-12-09T11:25:07.399233+00:00",
+  "stack": "note arch BC→RPPO edge→safe (variable N)"
+}

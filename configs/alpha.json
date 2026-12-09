@@ -1,0 +1,17 @@
+{
+  "run_name": "alpha_v2",
+  "optuna_run_name": "alpha_v2_optuna",
+  "tickers": [],
+  "universe_from_screen": true,
+  "max_names": 40,
+  "min_median_volume": 30000,
+  "lookback_days": 900,
+  "holdout_months": 6,
+  "pt_atr": 2.0,
+  "sl_atr": 1.0,
+  "max_horizon": 54,
+  "n_splits": 5,
+  "fee_rt": 0.0006,
+  "optuna": false,
+  "optuna_trials": 40
+}

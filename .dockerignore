@@ -1,0 +1,22 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+*.pyo
+.venv
+venv
+data/*
+!data/.gitkeep
+checkpoints/*
+!checkpoints/.gitkeep
+logs/*
+!logs/.gitkeep
+*.pt
+*.parquet
+data_probe.json
+план.txt
+.cursor
+agent-transcripts
+# wheels/*.whl НУЖНЫ в контексте сборки (prefetch)
+!wheels/
+!wheels/**

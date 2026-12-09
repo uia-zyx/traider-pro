@@ -1,0 +1,22 @@
+{
+  "tickers": [
+    "SBER",
+    "LKOH",
+    "GMKN",
+    "NVTK",
+    "PLZL",
+    "MTSS",
+    "MOEX",
+    "NLMK",
+    "CHMF",
+    "TATN"
+  ],
+  "n_models": 10,
+  "per_ticker_models": 4,
+  "lookback_days": 900,
+  "interval_minutes": 60,
+  "holdout_months": 6,
+  "out_dir": "checkpoints/rl",
+  "timesteps_scale": 1.0,
+  "n_envs": 2
+}

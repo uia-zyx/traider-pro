@@ -1,0 +1,9 @@
+{
+  "ticker": "SBER",
+  "n_models": 10,
+  "lookback_days": 900,
+  "interval_minutes": 60,
+  "holdout_months": 6,
+  "out_dir": "checkpoints/rl",
+  "timesteps_scale": 1.0
+}

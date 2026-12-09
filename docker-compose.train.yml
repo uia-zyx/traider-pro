@@ -1,0 +1,135 @@
+# Train / eval jobs — образ traider:latest (alpha+api).
+# Сборка:  docker compose -f docker-compose.train.yml build
+# Alpha:   docker compose -f docker-compose.train.yml --profile alpha run --rm train-alpha
+
+x-traider: &traider
+  image: traider:latest
+  build:
+    context: .
+    dockerfile: Dockerfile
+  working_dir: /app
+  volumes:
+    - ./traider:/app/traider
+    - ./configs:/app/configs
+    - ./data:/app/data
+    - ./checkpoints:/app/checkpoints
+    - ./logs:/app/logs
+    - ./scripts:/app/scripts
+  environment:
+    DATA_DIR: /app/data
+    CHECKPOINT_DIR: /app/checkpoints
+    LOG_DIR: /app/logs/traider
+    PYTHONPATH: /app
+    NVIDIA_VISIBLE_DEVICES: all
+    NVIDIA_DRIVER_CAPABILITIES: compute,utility
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+  ipc: host
+
+services:
+  screen-universe:
+    <<: *traider
+    container_name: traider-screen-universe
+    profiles: ["alpha"]
+    command:
+      [
+        "traider",
+        "screen-universe",
+        "--out",
+        "/app/configs/universe_liquid.json",
+        "--max-names",
+        "40",
+      ]
+
+  build-features:
+    <<: *traider
+    container_name: traider-build-features
+    profiles: ["alpha"]
+    command:
+      ["traider", "build-features", "-c", "/app/configs/alpha.json"]
+
+  train-alpha:
+    <<: *traider
+    container_name: traider-train-alpha
+    profiles: ["alpha"]
+    command:
+      [
+        "traider",
+        "train-alpha",
+        "-c",
+        "/app/configs/alpha.json",
+        "--out-dir",
+        "/app/checkpoints/alpha",
+      ]
+
+  train-alpha-optuna:
+    <<: *traider
+    container_name: traider-train-alpha-optuna
+    profiles: ["alpha"]
+    command:
+      [
+        "traider",
+        "train-alpha",
+        "-c",
+        "/app/configs/alpha.json",
+        "--out-dir",
+        "/app/checkpoints/alpha",
+        "--optuna",
+        "--n-trials",
+        "40",
+      ]
+
+  backtest-alpha:
+    <<: *traider
+    container_name: traider-backtest-alpha
+    profiles: ["alpha", "eval"]
+    command:
+      [
+        "traider",
+        "backtest-alpha",
+        "-c",
+        "/app/configs/alpha.json",
+        "--portfolio-config",
+        "/app/configs/portfolio.json",
+        "--model",
+        "/app/checkpoints/alpha/alpha_v2.joblib",
+        "--holdout-months",
+        "6",
+        "--out-dir",
+        "/app/logs/backtest_alpha_holdout",
+      ]
+
+  train-rl-sweep:
+    <<: *traider
+    container_name: traider-train-rl-sweep
+    profiles: ["rl"]
+    command:
+      [
+        "traider",
+        "train-rl-sweep",
+        "-c",
+        "/app/configs/rl_top30.json",
+        "--out-dir",
+        "/app/checkpoints/rl",
+      ]
+
+  train-rl-smoke:
+    <<: *traider
+    container_name: traider-train-rl-smoke
+    profiles: ["rl"]
+    command:
+      [
+        "traider",
+        "train-rl-sweep",
+        "-c",
+        "/app/configs/rl_top30.json",
+        "--out-dir",
+        "/app/checkpoints/rl",
+        "--timesteps-scale",
+        "0.15",
+      ]

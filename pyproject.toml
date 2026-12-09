@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "traider"
+version = "0.4.0"
+description = "MOEX alpha (LightGBM) → portfolio backtest / execution"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26.0",
+  "pandas>=2.2.0",
+  "requests>=2.32.0",
+  "pyarrow>=17.0.0",
+  "scikit-learn>=1.4.0",
+  "lightgbm>=4.3.0",
+  "joblib>=1.3.0",
+  "numba>=0.59.0",
+]
+
+[project.optional-dependencies]
+alpha = [
+  "optuna>=3.6.0",
+]
+api = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.32.0",
+  "python-multipart>=0.0.12",
+  "sse-starlette>=2.1.0",
+  "websockets>=12.0",
+  "openai>=1.40.0",
+]
+bcs = [
+  "websockets>=12.0",
+  "requests>=2.32.0",
+]
+rl = [
+  "gymnasium>=0.29.1",
+  "stable-baselines3>=2.3.0",
+  "sb3-contrib>=2.3.0",
+]
+storage = [
+  "boto3>=1.34.0",
+]
+dev = [
+  "pytest>=8.0.0",
+  "pytest-asyncio>=0.24.0",
+  "httpx>=0.27.0",
+  "optuna>=3.6.0",
+  "boto3>=1.34.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[project.scripts]
+traider = "traider.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["traider*"]
